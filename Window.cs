@@ -22,7 +22,11 @@ partial class Watch:Window {
  static Application app;
  Forms.NotifyIcon tray=new Forms.NotifyIcon();
  Window pop=new Window();
- bool busy,exit;
+ bool busy,exit,waiting;
+ void WaitForZapret(){
+ waiting=true;detail.Text="Ожидаю завершения другого zapret. Второй экземпляр не запущен.";
+ quality.Text="Внешний zapret";Report(detail.Text,100);
+ }
  Timer hide=new Timer{Interval=TimeSpan.FromSeconds(9)},poll=new Timer{Interval=TimeSpan.FromMilliseconds(360)},anim=new Timer{Interval=TimeSpan.FromMilliseconds(100)};
  TextBlock title,build,detail,quality,clock,pt,pm,pp,percent,pgrade,when;
  Button go,scan,update,stop,clean,auto;
@@ -157,7 +161,8 @@ partial class Watch:Window {
  var menu=new Forms.ContextMenuStrip();menu.Items.Add("Открыть",null,(s,e)=>OpenWindow());menu.Items.Add("Проверить",null,(s,e)=>Job("check"));menu.Items.Add("Подобрать ALT",null,(s,e)=>Job("scan"));menu.Items.Add("Выход",null,(s,e)=>{if(busy){OpenWindow();return;}exit=true;app.Shutdown();});tray.ContextMenuStrip=menu;
  Closing+=(s,e)=>{if(!exit){e.Cancel=true;Hide();}};
  int ticks=0;
- poll.Tick+=(s,e)=>{if(show.WaitOne(0))OpenWindow();if(++ticks%34==0&&!busy){try{var prev=alt;Detect();RefreshTitle();if(prev!=alt)Reset();}catch{}}};poll.Start();
+ poll.Tick+=(s,e)=>{if(show.WaitOne(0))OpenWindow();if(waiting&&!busy&&++ticks%10==0&&!External(root)){waiting=false;Job("check");}
+ if(!waiting&&++ticks%34==0&&!busy){try{var prev=alt;Detect();RefreshTitle();if(prev!=alt)Reset();}catch{}}};poll.Start();
  anim.Tick+=(s,e)=>Frame();anim.Start();Reset();
  }
  string last="";
@@ -194,6 +199,10 @@ partial class Watch:Window {
  void Post(string msg,int n,string snapshot){Dispatcher.BeginInvoke((Action)(()=>Paint(msg,n,snapshot)));}
  async void Job(string job){
  if(busy)return;
+ if(job!="latest"&&job!="clean"){
+ if(External(root)){WaitForZapret();return;}
+ waiting=false;
+ }
  bool compare=job=="compare",pick=job.StartsWith("pick:");
  var oldTable=File.GetLastWriteTimeUtc(TableFile());bool showRows=false;
  if(compare&&MessageBox.Show(this,"Проверить все ALT и открыть таблицу? Связь может прерываться. До вашего выбора вернётся текущий профиль.","Сравнить ALT",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
@@ -225,18 +234,15 @@ partial class Watch:Window {
  [STAThread]static int Main(string[] args){
  ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
  if(args.Length==2&&args[0]=="/fixed")return FixedJob(args[1]); Directory.CreateDirectory(home);LoadState();if(args.Length==2&&args[0]=="/import")return Import(args[1]);
- if(args.Length==1&&args[0]=="/upgrade")return Upgrade();
  if(args.Length>0&&args[0]=="/setup")return Install(args.Length==2?args[1]:null);
-
- if(args.Contains("/test")){
- testing=true;Detect();Console.WriteLine(root+" "+alt+" "+Choices().Length);
- if(Test(0,1)<0)return 2;
- Console.WriteLine(Latest()+" "+latest);Prepare(args[1],args[2]);return 0;
+ bool autoStart=args.Contains("/startup",StringComparer.OrdinalIgnoreCase);
+ if(!Same(Forms.Application.ExecutablePath,helper)||!Installed()||CurrentCopy()==null){
+ if(autoStart)return 1;
+ return Installer();
  }
  bool first;show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ZapretWatchOpen_"+Environment.UserName,out first);
- bool autoStart=args.Contains("/startup",StringComparer.OrdinalIgnoreCase); if(!first){if(!autoStart){show.Set();if(!Same(Forms.Application.ExecutablePath,helper)&&NeedsUpgrade())MessageBox.Show("Закройте happy zapret через «Выход» в трее и снова запустите установщик.","happy zapret");}return 0;}
-
- if(!FirstRun())return 0;
+ if(!first){if(!autoStart)show.Set();return 0;}
+ ProtectedState();
  if(File.Exists(Path.Combine(home,"legacy-proxy.enabled")))LegacyProxy();
 
  app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};

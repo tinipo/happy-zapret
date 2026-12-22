@@ -16,11 +16,11 @@ partial class Watch {
  static string original=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),@"happy zapret\zapret");
  static string state=home+@"\active.txt", log=home+@"\watch.log", status=home+@"\status.txt", cancel=home+@"\cancel";
  static string root,alt;
- static bool worker,testing;
+ static bool worker,testing=false;
  static Watch ui;
  static void LoadState(){
  if(fixedMode){ProtectedState();return;} root=original; alt="general (ALT11)";
- if(File.Exists(state)){var lines=File.ReadAllLines(state);if(lines.Length>=2){root=lines[0];alt=lines[1];}}
+ try{if(File.Exists(state)){var lines=File.ReadAllLines(state);if(lines.Length>=2){root=lines[0];alt=lines[1];}}}catch(IOException){}catch(UnauthorizedAccessException){}
  }
  static void Save(){
  File.WriteAllLines(state+".tmp",new[]{root,alt});

@@ -50,31 +50,4 @@ partial class Watch {
  tgPath=path;
  }catch(UnauthorizedAccessException){}catch(IOException){}
  }
- static bool FirstRun(){
- try{
- if(Installed()){if(!UpgradeIfNeeded())return false;
- try{ProtectedState();}catch(Exception){
- if(Environment.GetCommandLineArgs().Contains("/startup"))throw;
- var replacement=PickFolder(false);
- if(replacement==null||!LaunchAdmin(helper,"/import \""+replacement+"\""))return false;
- ProtectedState();Save();
- }
- return true;}
- if(!Environment.Is64BitOperatingSystem||Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE")!="AMD64")throw new Exception("Требуется Windows x64.");
- if(Directory.Exists(vault))throw new Exception("В Program Files уже есть happy zapret. Проверьте прежнюю установку.");
- var source=PickFolder(true);if(source==null)return false;
- if(source.Length==0)source=null;
- while(Process.GetProcessesByName("winws").Length+Process.GetProcessesByName("winws2").Length!=0){
- if(MessageBox.Show("Папка выбрана. Закройте уже запущенный zapret, чтобы не запускать два экземпляра. Затем нажмите «Повтор».","happy zapret",MessageBoxButtons.RetryCancel)!=System.Windows.Forms.DialogResult.Retry)return false;
- }
- if(MessageBox.Show((source==null?"Скачать zapret 2.0.0 с GitHub (Flowseal)":"Скопировать сборку из "+source)+" и установить happy zapret в Program Files? Будут созданы ярлык и две задачи Windows для запуска и подбора ALT.","happy zapret",MessageBoxButtons.YesNo)!=System.Windows.Forms.DialogResult.Yes)return false;
- bool tg=Process.GetProcessesByName("TgWsProxy_windows").Length==0&&MessageBox.Show("Скачать и запускать TGWSProxy 1.12.0 для Telegram? При первом запуске подтвердите подключение в Telegram.","happy zapret",MessageBoxButtons.YesNo)==System.Windows.Forms.DialogResult.Yes;
- if(source==null)DownloadZap();
- if(tg){try{DownloadTG();}catch(Exception e){MessageBox.Show("TGWSProxy не загружен. "+e.Message);}}
- if(!SetupOnce(source))return false;
- ProtectedState();Save();Shortcut(Environment.SpecialFolder.Desktop,"");Shortcut(Environment.SpecialFolder.Programs,"");
- if(MessageBox.Show("Запускать happy zapret при входе в Windows?","happy zapret",MessageBoxButtons.YesNo)==System.Windows.Forms.DialogResult.Yes)Shortcut(Environment.SpecialFolder.Startup,"/startup");
- return true;
- }catch(Exception e){MessageBox.Show(e.Message,"happy zapret");return false;}
- }
 }

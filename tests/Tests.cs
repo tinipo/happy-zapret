@@ -25,6 +25,14 @@ partial class Watch {
  Assert(!File.Exists(Path.Combine(second,"unrelated.txt")),"skip unrelated files");
  Assert(Discover(new[]{second,temp}).Length==2,"multiple candidates");
  Assert(ProfileOrDefault(second,"general (ALT11)")=="general (ALT5)","fallback profile");
+ Assert(Plan(false,false,false)=="Установить"&&Plan(true,false,false)=="Восстановить"&&Plan(true,true,true)=="Обновить"&&Plan(true,true,false)=="Восстановить","install, orphan, upgrade, repair");
+ vault=Path.Combine(temp,"old-app");
+ Directory.CreateDirectory(vault);
+ var prior=Path.Combine(vault,"active.txt");
+ File.WriteAllText(prior,"keep me");
+ var copy=StageCopy(second,null);
+ Assert(ValidFolder(copy)&&File.ReadAllText(prior)=="keep me"&&ValidFolder(second),"recover without touching older files");
+ Assert(StageCopy("/keep",copy)==copy&&Directory.GetDirectories(vault).Length==1,"reuse valid working copy");
  File.Delete(Path.Combine(second,@"bin\winws2.exe"));
  Assert(!ValidFolder(second),"reject broken binary layout");
  int[] a={150,160,170}, b={100,100,100}, good={48,50,52}, spikes={10,50,99}, down={-1,-1,-1}, bad={50,-1,50};
