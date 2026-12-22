@@ -1,0 +1,364 @@
+static PROXY: Mutex<Option<(String, String)>> = Mutex::new(None);
+fn test_proxy() {
+    let local = telegram().unwrap_or_else(|e| e.to_string());
+    let _ = atomic(home().join("telegram-status.txt"), &local);
+    let status = tg_release().unwrap_or_else(|_| "нет связи с GitHub".into());
+    log(
+        home().join("watch.log"),
+        &format!("TGWSProxy · {local} · {status}"),
+    );
+    *PROXY.lock().unwrap() = Some((local, format!("v{} / {status}", filever(&tgpath()))))
+}
+fn open(url: impl AsRef<std::ffi::OsStr>) {
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w("open").as_ptr(),
+            w(url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+fn filepicker(h: HWND) -> Option<P> {
+    unsafe {
+        let mut b = [0u16; 4096];
+        let mut d = OPENFILENAMEW::default();
+        let filter = w("Установщик\0*.exe\0");
+        d.lStructSize = size_of_val(&d) as _;
+        d.hwndOwner = h;
+        d.lpstrFilter = filter.as_ptr();
+        d.lpstrFile = b.as_mut_ptr();
+        d.nMaxFile = 4096;
+        d.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+        (GetOpenFileNameW(&mut d) != 0).then(|| P::from(string(&b)))
+    }
+}
+fn folder(h: HWND) -> Option<P> {
+    unsafe {
+        let mut d = BROWSEINFOW::default();
+        d.hwndOwner = h;
+        d.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+        let title = w("Выберите папку zapret или bin");
+        d.lpszTitle = title.as_ptr();
+        let pid = SHBrowseForFolderW(&d);
+        if pid.is_null() {
+            return None;
+        }
+        let mut b = [0; 4096];
+        let ok = SHGetPathFromIDListW(pid, b.as_mut_ptr());
+        CoTaskMemFree(pid.cast());
+        (ok != 0).then(|| P::from(string(&b)))
+    }
+}
+fn paste(h: HWND) -> String {
+    unsafe {
+        use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+        let mut s = String::new();
+        if OpenClipboard(h) != 0 {
+            let b = GetClipboardData(13);
+            if !b.is_null() {
+                let p = GlobalLock(b);
+                if !p.is_null() {
+                    s = string(std::slice::from_raw_parts(
+                        p.cast(),
+                        (GlobalSize(b) / 2).min(128),
+                    ));
+                    GlobalUnlock(b);
+                }
+            }
+            CloseClipboard();
+        }
+        s.trim().into()
+    }
+}
+impl App {
+    fn launch(&mut self, job: &str) {
+        if self.work.is_some() {
+            return;
+        }
+        if job.starts_with("import:") && active(&self.profile.root).is_err() {
+            alert("Закройте другой экземпляр zapret перед импортом.");
+            return;
+        }
+        if !self.setup
+            && job != "self"
+            && job != "latest"
+            && job != "clean"
+            && active(&self.profile.root).is_err()
+        {
+            self.waiting = true;
+            self.status = "Ожидаю завершения внешнего zapret".into();
+            self.toast = true;
+            self.until = Some(Instant::now() + ms(9000));
+            return;
+        }
+        self.job = job.into();
+        self.waiting = false;
+        self.progress = 1;
+        self.status = "Подготовка…".into();
+        self.until = None;
+        self.toast = !self.setup && job != "self";
+        *STATUS.lock().unwrap() = String::new();
+        let _ = fs::remove_file(home().join("cancel"));
+        let auto = self.auto;
+        let tg = self.tg;
+        let src = if same(&P::from(&self.choice), &self.profile.root) && !self.choice.is_empty() {
+            "/keep".to_owned()
+        } else {
+            self.choice.clone()
+        };
+        let job = job.to_string();
+        let root = self.profile.root.clone();
+        self.work = Some(thread::spawn(move || match job.as_str() {
+            "install" => wizard(&src, auto, tg),
+            "self" => {
+                let s = check_app()?;
+                report(100, &s, "");
+                Ok(())
+            }
+            "clean" => dispatch("clean"),
+            _ => {
+                let proxy = thread::spawn(test_proxy);
+                let res = (|| -> Result<()> {
+                    if job == "latest" {
+                        report(12, "Проверяю релизы Flowseal", "");
+                        let (v, _) = latest()?;
+                        if newer(&v, &version(&root))
+                            && ask(&format!("Установить zapret {v} и проверить соединение?"))
+                        {
+                            dispatch("update")?
+                        } else {
+                            report(100, &format!("Версия zapret на GitHub — {v}"), "")
+                        }
+                        Ok(())
+                    } else {
+                        dispatch(&job)
+                    }
+                })();
+                let _ = proxy.join();
+                res
+            }
+        }));
+    }
+    fn poll(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.work.is_some() {
+            let s = STATUS.lock().unwrap().clone();
+            if !s.is_empty() {
+                self.apply(&s)
+            }
+            if let Some((s, v)) = PROXY.lock().unwrap().take() {
+                self.tg_status = s;
+                self.tg_version = v
+            }
+            if self.work.as_ref().unwrap().is_finished() {
+                match self
+                    .work
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка фоновой операции")))
+                {
+                    Err(e) => {
+                        self.progress = -1;
+                        self.status = format!("{e:#}");
+                        log(home().join("watch.log"), &self.status)
+                    }
+                    Ok(()) => {
+                        let s = STATUS.lock().unwrap().clone();
+                        if !s.is_empty() {
+                            self.apply(&s)
+                        }
+                        if let Ok(p) = Profile::load() {
+                            self.profile = p;
+                            self.version = version(&self.profile.root);
+                            self.alt = short(&self.profile.alt).into()
+                        }
+                        if self.job == "install" {
+                            self.installed = true;
+                            self.choice = self.profile.root.display().to_string()
+                        }
+                        if self.job == "compare" && self.progress == 100 {
+                            self.table()
+                        }
+                    }
+                }
+                self.until = Some(Instant::now() + ms(9000));
+                self.job.clear();
+            }
+        }
+        if self.until.is_some_and(|x| Instant::now() > x) {
+            self.toast = false;
+            self.until = None
+        }
+        if self.waiting && self.tick % 35 == 0 && active(&self.profile.root).is_ok() {
+            self.launch("check")
+        }
+        if !self.setup && !self.waiting && self.tick % 120 == 0 && self.work.is_none() {
+            let old = self.profile.alt.clone();
+            let _ = self.profile.detect();
+            if old != self.profile.alt {
+                self.alt = short(&self.profile.alt).into();
+                self.data = Series::default();
+                self.when.clear()
+            }
+        }
+    }
+    fn choose(&mut self, mut p: P) -> Result<()> {
+        if p.ends_with("bin") {
+            p.pop();
+        }
+        if !valid(&p) {
+            let sub = fs::read_dir(&p)?
+                .flatten()
+                .map(|x| x.path())
+                .filter(|p| valid(p))
+                .collect::<Vec<_>>();
+            ensure!(sub.len() == 1, "Выберите одну полную сборку zapret");
+            p = sub[0].clone()
+        }
+        safe(&p)?;
+        self.choice = p.display().to_string();
+        if self.setup {
+            self.page = Setup
+        } else {
+            self.page = Main;
+            if !same(&p, &self.profile.root) {
+                self.launch(&format!("import:{}", self.choice))
+            }
+        }
+        Ok(())
+    }
+    fn act(&mut self, h: HWND, id: &str) -> Result<bool> {
+        if self.work.is_some()
+            && !matches!(
+                id,
+                "open" | "dismiss" | "cancel" | "min" | "glass" | "close" | "root" | "log" | "exit"
+            )
+        {
+            return Ok(false);
+        }
+        match id {
+            "exit" => {
+                if self.work.is_none() {
+                    stop_tray();
+                    return Ok(true);
+                }
+                self.visible = true
+            }
+            "close" => match self.page {
+                Setup => return Ok(self.work.is_none()),
+                Main => self.visible = false,
+                _ => self.page = if self.setup { Setup } else { Main },
+            },
+            "min" => unsafe {
+                ShowWindow(h, SW_MINIMIZE);
+            },
+            "open" => {
+                self.visible = true;
+                self.toast = false;
+                unsafe {
+                    ShowWindow(h, SW_RESTORE);
+                    SetForegroundWindow(h);
+                }
+            }
+            "dismiss" => self.toast = false,
+            "glass" => {
+                self.glass = (self.glass + 1) % 3;
+                atomic(home().join("glass.txt"), self.glass.to_string())?
+            }
+            "auto" => {
+                if !self.setup {
+                    autostart(!self.auto)?
+                }
+                self.auto = !self.auto
+            }
+            "proxy" => self.tg = !self.tg,
+            "install" => {
+                if self.installed {
+                    Command::new(exe()).current_dir(vault()).spawn()?;
+                    return Ok(true);
+                } else {
+                    self.launch("install")
+                }
+            }
+            "folders" => {
+                self.offset = 0;
+                self.dirs = discover();
+                self.page = Folders
+            }
+            "browse" => {
+                if let Some(p) = folder(h) {
+                    self.choose(p)?
+                }
+            }
+            "download" => {
+                self.choice.clear();
+                self.page = Setup
+            }
+            "tg" => open("https://github.com/Flowseal/tg-ws-proxy/releases/latest"),
+            "root" => open(&self.profile.root),
+            "log" => {
+                Command::new(sys("notepad.exe"))
+                    .arg(home().join("watch.log"))
+                    .spawn()?;
+            }
+            "cancel" => {
+                atomic(home().join("cancel"), "cancel")?;
+                self.status = "Отменяю…".into()
+            }
+            "updates" => {
+                self.page = Updates;
+                self.status = "Для проверки нужен доступ через Git или GitHub CLI.".into()
+            }
+            "releases" => open(RELEASES),
+            "paste" => {
+                let hash = paste(h);
+                ensure!(
+                    hash.len() == 64 && hash.bytes().all(|x| x.is_ascii_hexdigit()),
+                    "Скопируйте 64 символа SHA-256"
+                );
+                self.hash = hash
+            }
+            "local" => {
+                if let Some(p) = filepicker(h) {
+                    launch_update(&p, &self.hash)?
+                }
+            }
+            "latest" => {
+                self.page = Main;
+                self.launch(id)
+            }
+            "scan" | "compare" => {
+                self.visible = true;
+                if ask(if id == "scan" {
+                    "Проверить все ALT и выбрать лучший? Связь может прерываться."
+                } else {
+                    "Проверить все ALT и открыть таблицу? До выбора вернётся текущий профиль. Связь может прерываться."
+                }) {
+                    self.launch(id)
+                }
+            }
+            "clean" => {
+                if ask("Отправить старые сборки без hosts в корзину?")
+                {
+                    self.launch(id)
+                }
+            }
+            "check" | "self" => self.launch(id),
+            x if x.starts_with("dir") => {
+                let p = self.dirs[x[3..].parse::<usize>()?].clone();
+                self.choose(p)?
+            }
+            x if x.starts_with("pick") => {
+                let name = self.rows[x[4..].parse::<usize>()?].0.clone();
+                self.page = Main;
+                self.launch(&name)
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+}

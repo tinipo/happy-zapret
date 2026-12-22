@@ -1,0 +1,985 @@
+use super::*;
+use draw::*;
+use std::thread::JoinHandle;
+use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Setup,
+    Updates,
+    Table,
+    Folders,
+    Toast,
+}
+use Page::*;
+impl Page {
+    fn size(self) -> (i32, i32) {
+        match self {
+            Main => (720, 610),
+            Setup => (660, 534),
+            Updates => (580, 420),
+            Table => (850, 672),
+            Folders => (660, 470),
+            Toast => (418, 210),
+        }
+    }
+}
+const SERVICES: [&str; 3] = ["YouTube", "Discord", "Cloudflare"];
+const GLASS: [&str; 3] = ["Фон · блюр", "Фон · стекло", "Фон · тёмный"];
+fn val(n: i32) -> String {
+    if n < 0 {
+        "—".into()
+    } else {
+        n.to_string()
+    }
+}
+fn unit(n: i32) -> String {
+    if n < 0 {
+        "—".into()
+    } else {
+        format!("{n} мс")
+    }
+}
+fn prog(c: &Canvas, x: i32, y: i32, width: i32, n: i32) {
+    c.fill(x, y, width, 3, 44);
+    c.fill(
+        x,
+        y,
+        if n < 0 {
+            width
+        } else {
+            width * n.min(100) / 100
+        },
+        3,
+        248,
+    )
+}
+struct App {
+    setup: bool,
+    page: Page,
+    profile: Profile,
+    art: Art,
+    glass: usize,
+    visible: bool,
+    toast: bool,
+    until: Option<Instant>,
+    auto: bool,
+    tg: bool,
+    installed: bool,
+    choice: String,
+    dirs: Vec<P>,
+    rows: Vec<(String, Series)>,
+    offset: usize,
+    progress: i32,
+    status: String,
+    data: Series,
+    alt: String,
+    when: String,
+    tg_status: String,
+    tg_version: String,
+    hash: String,
+    job: String,
+    work: Option<JoinHandle<Result<()>>>,
+    tick: usize,
+    version: String,
+    waiting: bool,
+}
+impl App {
+    fn new(setup: bool) -> Self {
+        let profile = Profile::load().unwrap_or_default();
+        let alt = short(&profile.alt).to_string();
+        let version = version(&profile.root);
+        let dirs = if setup { discover() } else { vec![] };
+        let choice = dirs
+            .first()
+            .map(|x| x.display().to_string())
+            .unwrap_or_default();
+        let glass = read(home().join("glass.txt"))
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|x| *x < 3)
+            .unwrap_or_else(|| unsafe {
+                use windows_sys::Win32::System::Registry::*;
+                let mut n = 1u32;
+                let mut len = 4;
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    w(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+                    w("EnableTransparency").as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    null_mut(),
+                    (&mut n as *mut u32).cast(),
+                    &mut len,
+                );
+                usize::from(n == 0)
+            });
+        let mut a = Self {
+            setup,
+            page: if setup { Setup } else { Main },
+            profile,
+            art: Art::load(),
+            glass,
+            visible: true,
+            toast: false,
+            until: None,
+            auto: startup().exists() || setup && !exe().exists(),
+            tg: true,
+            installed: false,
+            choice,
+            dirs,
+            rows: vec![],
+            offset: 0,
+            progress: 0,
+            status: if setup {
+                "Активный профиль продолжит работать."
+            } else {
+                "Готов к проверке"
+            }
+            .into(),
+            data: Series::default(),
+            alt,
+            when: String::new(),
+            tg_status: read(home().join("telegram-status.txt")),
+            tg_version: format!("v{}", filever(&tgpath())),
+            hash: String::new(),
+            job: String::new(),
+            work: None,
+            tick: 0,
+            version,
+            waiting: false,
+        };
+        if !setup {
+            let s = read(home().join("rust-result.txt"));
+            if s.lines()
+                .nth(2)
+                .is_some_and(|x| x.starts_with(&format!("{}|", a.alt)))
+            {
+                a.apply(&s)
+            }
+        }
+        a
+    }
+    fn apply(&mut self, s: &str) {
+        let mut l = s.lines();
+        self.progress = l.next().unwrap_or("0").parse().unwrap_or(0);
+        self.status = l.next().unwrap_or("").into();
+        if let Some(row) = l.next().filter(|s| s.contains('|')) {
+            self.alt = row.split('|').next().unwrap().into();
+            self.data = parse(row);
+            self.when = l.next().unwrap_or_default().into()
+        }
+    }
+    fn table(&mut self) {
+        self.rows = read(vault().join("comparison.txt"))
+            .lines()
+            .map(|s| (s.split('|').next().unwrap_or("").into(), parse(s)))
+            .collect();
+        self.rows.sort_by_key(|(_, s)| score(s) as u32);
+        self.page = Table;
+        self.offset = 0;
+        self.toast = false;
+        self.visible = true;
+    }
+    fn render(&self, c: &mut Canvas, page: Page) {
+        c.start();
+        let busy = self.work.is_some();
+        let n = self.progress;
+        let pct = if n < 0 {
+            "[ ! ]".into()
+        } else {
+            format!("{n}%")
+        };
+        let g = grade(&self.data);
+        if page != Toast {
+            c.button(page.size().0 - 65, 6, 40, 40, "╳", "close", 2)
+        }
+        match page {
+            Main => {
+                c.icon(25, 9, 34);
+                c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
+                c.text(
+                    229,
+                    17,
+                    85,
+                    14,
+                    &format!("v{}", self.version),
+                    187,
+                    true,
+                    false,
+                    0,
+                );
+                c.button(315, 9, 152, 34, "Выбрать папку…", "folders", 2);
+                c.button(476, 9, 119, 34, GLASS[self.glass], "glass", 2);
+                c.button(608, 7, 40, 38, "─", "min", 2);
+                c.fill(26, 55, 668, 1, 80);
+                c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
+                c.t(315, 77, 92, 14, &clock()[6..]);
+                c.text(23, 97, 372, 65, &self.alt, 255, true, true, 0);
+                c.label(28, 168, 385, 21, g);
+                if !self.when.is_empty() {
+                    c.text(
+                        29,
+                        206,
+                        390,
+                        13,
+                        &format!("Медиана HTTPS   /   {}", self.when),
+                        195,
+                        true,
+                        false,
+                        0,
+                    )
+                }
+                c.girl(&self.art, 453, 63, self.tick, false, 211);
+                for x in [417, 682] {
+                    for y in [66, 208] {
+                        c.t(x, y, 13, 14, "+")
+                    }
+                }
+                for (i, s) in self.data.iter().enumerate() {
+                    let x = 26 + 226 * i as i32;
+                    c.fill(x, 245, 216, 139, 12);
+                    c.fill(x, 245, 216, 1, 100);
+                    c.text(
+                        x + 11,
+                        254,
+                        127,
+                        15,
+                        &SERVICES[i].to_uppercase(),
+                        255,
+                        true,
+                        true,
+                        0,
+                    );
+                    c.text(
+                        x + 134,
+                        255,
+                        70,
+                        13,
+                        &format!(
+                            "{} / {}",
+                            s.iter().filter(|x| **x >= 0).count(),
+                            if self.job == "compare" || self.job == "scan" && n < 85 {
+                                3
+                            } else {
+                                5
+                            }
+                        ),
+                        218,
+                        true,
+                        false,
+                        2,
+                    );
+                    c.t(x + 10, 288, 134, 26, &unit(med(s)));
+                    c.text(
+                        x + 11,
+                        345,
+                        200,
+                        13,
+                        &format!(
+                            "{}   {}",
+                            if i == 2 {
+                                "Джиттер"
+                            } else {
+                                "Разброс"
+                            },
+                            unit(delta(s, i == 2))
+                        ),
+                        219,
+                        true,
+                        false,
+                        0,
+                    );
+                    for j in 0..5 {
+                        let xx = x + 143 + j * 13;
+                        let v = s.get(j as usize).copied().unwrap_or_default();
+                        let h = if v < 0 {
+                            44
+                        } else {
+                            (v * 44 / if i == 2 { 300 } else { 1200 }).clamp(2, 44)
+                        };
+                        c.fill(xx, 293, 8, 44, 22);
+                        c.fill(xx, 337 - h, 8, h, if v < 0 { 63 } else { 238 });
+                        c.target(xx, 293, 9, 44, &format!("bar{i}:{v}"))
+                    }
+                }
+                c.fill(26, 395, 668, 51, 13);
+                c.text(42, 402, 180, 15, "TGWSPROXY", 255, true, true, 0);
+                c.text(42, 422, 310, 12, &self.tg_version, 215, true, false, 0);
+                c.label(249, 407, 340, 14, &self.tg_status);
+                c.button(
+                    581,
+                    401,
+                    106,
+                    38,
+                    if self.tg_version.contains("доступна") {
+                        "Обновить ↗"
+                    } else {
+                        "Релизы ↗"
+                    },
+                    "tg",
+                    2,
+                );
+                let info = c
+                    .hot
+                    .strip_prefix("bar")
+                    .and_then(|s| s.split_once(':'))
+                    .map(|(i, x)| {
+                        format!("{}  /  {} мс", SERVICES[i.parse::<usize>().unwrap()], x)
+                    });
+                c.label(26, 455, 593, 15, info.as_deref().unwrap_or(&self.status));
+                c.text(625, 458, 68, 15, &pct, 255, true, false, 2);
+                prog(c, 26, 494, 668, n);
+                c.button(
+                    26,
+                    515,
+                    212,
+                    42,
+                    "Проверить сейчас",
+                    if busy { "" } else { "check" },
+                    1,
+                );
+                if busy {
+                    c.button(250, 515, 220, 42, "Отменить", "cancel", 0)
+                } else {
+                    c.button(250, 515, 170, 42, "Подобрать ALT", "scan", 0);
+                    c.button(426, 515, 44, 42, "", "compare", 0);
+                    for i in -12i32..=12 {
+                        let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
+                        for y in [536 - h, 536 + h] {
+                            c.fill(448 + i, y, 1, 2, 238)
+                        }
+                        if i.abs() < 4 {
+                            c.fill(448 + i, 533, 1, 7, 245)
+                        }
+                    }
+                }
+                c.button(
+                    482,
+                    515,
+                    212,
+                    42,
+                    "Обновления",
+                    if busy { "" } else { "updates" },
+                    0,
+                );
+                c.button(
+                    15,
+                    563,
+                    141,
+                    39,
+                    if self.auto {
+                        "[×]  Автозапуск"
+                    } else {
+                        "[ ]  Автозапуск"
+                    },
+                    "auto",
+                    2,
+                );
+                c.button(175, 563, 95, 39, "Журнал ↗", "log", 2);
+                c.button(295, 563, 142, 39, "Папка zapret ↗", "root", 2);
+                c.button(502, 563, 202, 39, "Убрать старые сборки", "clean", 2);
+            }
+            Toast => {
+                c.target(0, 0, 418, 210, "open");
+                c.icon(16, 7, 28);
+                c.t(53, 11, 180, 15, NAME);
+                c.text(300, 12, 67, 14, &pct, 255, true, false, 2);
+                c.button(375, 4, 36, 34, "╳", "dismiss", 2);
+                c.label(17, 41, 278, 18, &format!("{}   /   {g}", self.alt));
+                c.girl(&self.art, 298, 39, self.tick, true, 106);
+                for (i, s) in self.data.iter().enumerate() {
+                    c.t(
+                        18,
+                        71 + 15 * i as i32,
+                        280,
+                        13,
+                        &format!(
+                            "{:11}{:>4} мс {} {:>4}  {}/{}",
+                            SERVICES[i],
+                            val(med(s)),
+                            if i == 2 { "J" } else { "Δ" },
+                            val(delta(s, i == 2)),
+                            s.iter().filter(|x| **x >= 0).count(),
+                            if self.job == "compare" || self.job == "scan" && n < 85 {
+                                3
+                            } else {
+                                5
+                            }
+                        ),
+                    )
+                }
+                c.t(18, 128, 388, 13, &format!("TGWS  ·  {}", self.tg_status));
+                c.label(18, 156, 385, 14, &self.status);
+                prog(c, 18, 192, 382, n)
+            }
+            Setup => {
+                c.icon(24, 11, 32);
+                c.text(67, 15, 173, 17, NAME, 255, true, true, 0);
+                c.t(418, 17, 168, 14, &format!("SETUP   /   {VERSION}"));
+                c.fill(26, 55, 608, 1, 80);
+                let upgrade = exe().exists();
+                let verb = if !upgrade {
+                    "Установить"
+                } else if newer(VERSION, &filever(&exe())) {
+                    "Обновить"
+                } else {
+                    "Восстановить"
+                };
+                let head = if self.installed {
+                    "Всё готово".to_owned()
+                } else {
+                    format!("{verb} happy zapret")
+                };
+                c.text(24, 81, 418, 30, &head, 255, false, true, 0);
+                let lines = if self.installed {
+                    ["Ярлыки добавлены на рабочий стол", "и в меню «Пуск»."]
+                } else if upgrade {
+                    [
+                        "Сохраним профиль и настройки. Обновится",
+                        "приложение и его ярлыки.",
+                    ]
+                } else {
+                    ["Проверка соединения, сравнение ALT", "и запуск из трея."]
+                };
+                for (i, t) in lines.iter().enumerate() {
+                    c.label(27, 139 + i as i32 * 21, 409, 15, t)
+                }
+                c.girl(&self.art, 435, 62, self.tick, false, 171);
+                for x in [421, 609] {
+                    for y in [66, 188] {
+                        c.t(x, y, 14, 14, "+")
+                    }
+                }
+                c.fill(26, 216, 608, 69, 13);
+                c.t(39, 225, 421, 13, "ZAPRET   /   ИСТОЧНИК СБОРКИ");
+                c.label(
+                    39,
+                    249,
+                    450,
+                    14,
+                    if self.choice.is_empty() {
+                        "Скачать zapret 2.0.0 с GitHub"
+                    } else {
+                        &self.choice
+                    },
+                );
+                c.button(495, 231, 124, 39, "Изменить…", "folders", 0);
+                c.button(
+                    26,
+                    299,
+                    295,
+                    41,
+                    if self.auto {
+                        "[×]  Запускать при входе"
+                    } else {
+                        "[ ]  Запускать при входе"
+                    },
+                    "auto",
+                    0,
+                );
+                let exists = tgpath().exists();
+                c.button(
+                    331,
+                    299,
+                    303,
+                    41,
+                    if exists {
+                        "[+]  TGWSProxy уже есть"
+                    } else if self.tg {
+                        "[×]  Установить TGWSProxy"
+                    } else {
+                        "[ ]  Установить TGWSProxy"
+                    },
+                    if exists { "" } else { "proxy" },
+                    0,
+                );
+                c.label(27,350,608,14,"Установка в Program Files. Windows запросит права для настройки двух задач запуска");
+                c.label(27, 369, 608, 14, "и подбора ALT.");
+                c.label(27, 403, 608, 14, &self.status);
+                prog(c, 26, 453, 608, n);
+                c.t(27, 487, 230, 13, "WINDOWS x64");
+                c.button(
+                    358,
+                    472,
+                    276,
+                    44,
+                    &format!(
+                        "{}   →",
+                        if self.installed {
+                            "Открыть happy zapret"
+                        } else if busy {
+                            "Установка…"
+                        } else {
+                            verb
+                        }
+                    ),
+                    "install",
+                    1,
+                )
+            }
+            Updates => {
+                c.t(24, 16, 300, 16, "ОБНОВЛЕНИЯ");
+                c.fill(24, 55, 532, 1, 80);
+                c.t(24, 72, 475, 19, &format!("happy zapret   /   v{VERSION}"));
+                c.label(24, 108, 532, 14, &self.status);
+                c.button(24, 166, 256, 40, "Проверить версию", "self", 1);
+                c.button(292, 166, 264, 40, "Релизы на GitHub ↗", "releases", 0);
+                c.t(24, 226, 525, 13, "SHA-256  /  для установки из файла");
+                c.button(
+                    24,
+                    256,
+                    352,
+                    40,
+                    if self.hash.is_empty() {
+                        "Вставить SHA-256 из буфера"
+                    } else {
+                        &self.hash
+                    },
+                    "paste",
+                    0,
+                );
+                c.button(388, 256, 168, 40, "Выбрать файл…", "local", 0);
+                c.fill(24, 321, 532, 1, 80);
+                c.t(24, 355, 265, 16, "zapret  /  TGWSProxy");
+                c.button(292, 345, 264, 42, "Проверить компоненты", "latest", 0)
+            }
+            Folders => {
+                c.t(26, 17, 460, 17, "ZAPRET   /   ВЫБОР ПАПКИ");
+                c.fill(26, 55, 608, 1, 80);
+                c.label(
+                    26,
+                    72,
+                    605,
+                    14,
+                    "Выберите найденную сборку или укажите её папку вручную.",
+                );
+                for (i, p) in self.dirs.iter().enumerate().skip(self.offset).take(6) {
+                    c.button(
+                        26,
+                        111 + 44 * (i - self.offset) as i32,
+                        608,
+                        40,
+                        &p.display().to_string(),
+                        &format!("dir{i}"),
+                        0,
+                    )
+                }
+                c.button(26, 400, 274, 42, "Обзор…", "browse", 1);
+                if self.setup {
+                    c.button(314, 400, 320, 42, "Скачать с GitHub", "download", 0)
+                }
+            }
+            Table => {
+                c.text(24, 17, 365, 22, "Сравнение ALT", 255, false, true, 0);
+                c.t(
+                    651,
+                    23,
+                    135,
+                    15,
+                    &format!("Активен {}", short(&self.profile.alt)),
+                );
+                let mut hint =
+                    "Медианы в мс. Наведите на строку, чтобы увидеть все замеры.".to_string();
+                let xs = [26, 132, 244, 352, 475, 587, 683];
+                for (x, t) in xs.into_iter().zip([
+                    "Профиль",
+                    "YouTube",
+                    "Discord",
+                    "Cloudflare",
+                    "Джиттер",
+                    "Балл",
+                    "Выбор",
+                ]) {
+                    c.text(x, 92, 108, 14, t, 207, true, false, 0)
+                }
+                for (i, (a, s)) in self.rows.iter().enumerate().skip(self.offset).take(14) {
+                    let y = 120 + 34 * (i - self.offset) as i32;
+                    let active = a == short(&self.profile.alt);
+                    let hot = c.hot == format!("row{i}") || c.hot == format!("pick{i}");
+                    if hot {
+                        hint = format!(
+                            "YouTube {:?}  ·  Discord {:?}  ·  Cloudflare {:?}",
+                            s[0], s[1], s[2]
+                        )
+                    }
+                    c.fill(
+                        16,
+                        y,
+                        797,
+                        33,
+                        if hot {
+                            52
+                        } else if i == 0 {
+                            35
+                        } else if i % 2 == 0 {
+                            17
+                        } else {
+                            7
+                        },
+                    );
+                    c.target(16, y, 797, 33, &format!("row{i}"));
+                    c.t(
+                        26,
+                        y + 6,
+                        98,
+                        15,
+                        &format!("{a}{}", if active { "  •" } else { "" }),
+                    );
+                    for j in 0..3 {
+                        c.t(
+                            xs[1 + j],
+                            y + 6,
+                            100,
+                            15,
+                            &format!(
+                                "{}{}",
+                                val(med(&s[j])),
+                                if s[j].contains(&-1) { " !" } else { "" }
+                            ),
+                        )
+                    }
+                    c.t(475, y + 6, 80, 15, &val(delta(&s[2], true)));
+                    c.t(587, y + 6, 80, 15, &val(score(s)));
+                    let pick = format!("pick{i}");
+                    c.button(
+                        672,
+                        y + 2,
+                        138,
+                        29,
+                        if active {
+                            "Активен"
+                        } else if s[0].is_empty() {
+                            "Не запущен"
+                        } else {
+                            "Выбрать"
+                        },
+                        if active || s[0].is_empty() { "" } else { &pick },
+                        if i == 0 { 1 } else { 2 },
+                    )
+                }
+                c.label(25, 52, 805, 14, &hint);
+                c.label(24,602,808,13,"Меньше балл — лучше.   !  Есть ошибки.   —  Нет данных или ALT исключён из автоподбора.");
+                c.label(
+                    24,
+                    633,
+                    505,
+                    14,
+                    &format!("При закрытии останется {}", short(&self.profile.alt)),
+                );
+                c.button(640, 628, 184, 34, "Оставить текущий", "close", 0)
+            }
+        }
+    }
+}
+
+include!("actions.rs");
+fn tray() -> HWND {
+    unsafe { FindWindowW(w("HappyZapret.Idle").as_ptr(), null()) }
+}
+fn stop_tray() {
+    unsafe {
+        let h = tray();
+        if !h.is_null() {
+            PostMessageW(h, WM_CLOSE, 0, 0);
+        }
+    }
+}
+const SIGNAL: u32 = WM_APP + 10;
+unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    if m == WM_CLOSE {
+        PostMessageW(h, SIGNAL, 5, 0);
+        return 0;
+    }
+    DefWindowProcW(h, m, a, b)
+}
+unsafe fn create(cls: &str, pop: bool) -> HWND {
+    let name = w(cls);
+    let mut wc = WNDCLASSW::default();
+    wc.hInstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+    wc.lpfnWndProc = Some(proc);
+    wc.lpszClassName = name.as_ptr();
+    wc.hIcon = LoadIconW(wc.hInstance, 1usize as _);
+    RegisterClassW(&wc);
+    CreateWindowExW(
+        WS_EX_LAYERED
+            | if pop {
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+            } else {
+                WS_EX_APPWINDOW
+            },
+        name.as_ptr(),
+        w(NAME).as_ptr(),
+        WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        wc.hInstance,
+        null(),
+    )
+}
+pub fn run(mode: &str) -> Result<()> {
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize as _);
+        windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
+        let setup = !same(&env::current_exe()?, &exe())
+            || Profile::load().is_err()
+            || read(vault().join("ready")).trim() != sid()?;
+        let cls = if setup {
+            "HappyZapret.Setup2"
+        } else {
+            "HappyZapret.Main2"
+        };
+        let mux = Handle(CreateMutexW(null(), 0, w(format!(r"Local\{cls}")).as_ptr()));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            for _ in 0..40 {
+                let h = FindWindowW(w(cls).as_ptr(), null());
+                if !h.is_null() {
+                    if mode != "/startup" {
+                        PostMessageW(
+                            h,
+                            SIGNAL,
+                            match mode {
+                                "/traycheck" => 2,
+                                "/trayscan" => 3,
+                                "/trayexit" => 4,
+                                _ => 1,
+                            },
+                            0,
+                        );
+                    }
+                    break;
+                }
+                thread::sleep(ms(50))
+            }
+            return Ok(());
+        }
+        ensure!(!mux.0.is_null());
+        if mode == "/trayexit" {
+            stop_tray();
+            return Ok(());
+        }
+        if setup && mode == "/startup" {
+            return Ok(());
+        }
+        let h = create(cls, false);
+        let pop = create("HappyZapret.Toast2", true);
+        ensure!(!h.is_null() && !pop.is_null(), "Не удалось создать окно");
+        if !setup && tray().is_null() {
+            hidden(vault().join("happy-tray.exe")).spawn()?;
+        }
+        let mut app = App::new(setup);
+        app.visible = setup || !matches!(mode, "/startup" | "/traycheck");
+        let mut page = app.page;
+        let mut c = Canvas::new(page.size().0, page.size().1);
+        let mut mini = Canvas::new(418, 210);
+        c.place(h, false);
+        mini.place(pop, true);
+        let mut style = 99;
+        let mut start = (!setup && mode == "/startup").then(|| Instant::now() + ms(7500));
+        if !setup && start.is_none() {
+            if mode == "/trayscan" {
+                app.act(h, "scan")?;
+            } else if mode != "/trayopen" || app.when.is_empty() {
+                app.launch("check")
+            }
+        }
+        SetTimer(h, 1, 100, None);
+        let mut msg = MSG::default();
+        let mut idle = 0;
+        let mut net_waits = 0;
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let is_pop = msg.hwnd == pop;
+            let canvas = if is_pop { &mut mini } else { &mut c };
+            let mut id = String::new();
+            match msg.message {
+                WM_TIMER => {
+                    if start.is_some_and(|s| Instant::now() >= s) {
+                        if net_waits < 20 && !network_available() {
+                            net_waits += 1;
+                            start = Some(Instant::now() + ms(1500))
+                        } else {
+                            start = None;
+                            app.launch("check")
+                        }
+                    }
+                    app.poll();
+                    if !app.visible
+                        && !app.toast
+                        && !app.waiting
+                        && app.work.is_none()
+                        && start.is_none()
+                    {
+                        idle += 1;
+                        if idle >= 20 {
+                            break;
+                        }
+                    } else {
+                        idle = 0
+                    }
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    let hit =
+                        canvas.hit(msg.lParam as i16 as i32, (msg.lParam >> 16) as i16 as i32);
+                    let hand = !hit.is_empty();
+                    SetCursor(LoadCursorW(
+                        null_mut(),
+                        if hand { IDC_HAND } else { IDC_ARROW },
+                    ));
+                    if msg.message == WM_LBUTTONDOWN && !hand && !is_pop {
+                        ReleaseCapture();
+                        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as _, 0);
+                        continue;
+                    }
+                    if msg.message == WM_LBUTTONUP {
+                        id = hit.clone()
+                    } else if canvas.hot == hit {
+                        continue;
+                    }
+                    canvas.hot = hit;
+                }
+                WM_MOUSEWHEEL => {
+                    let max = match page {
+                        Table => app.rows.len().saturating_sub(14),
+                        Folders => app.dirs.len().saturating_sub(6),
+                        _ => 0,
+                    };
+                    app.offset = if (msg.wParam >> 16) as i16 > 0 {
+                        app.offset.saturating_sub(1)
+                    } else {
+                        (app.offset + 1).min(max)
+                    }
+                }
+                WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize => id = "close".into(),
+                WM_KEYDOWN
+                    if page == Updates
+                        && msg.wParam == 86
+                        && GetKeyState(VK_CONTROL as i32) < 0 =>
+                {
+                    id = "paste".into()
+                }
+                SIGNAL => {
+                    id = match msg.wParam {
+                        2 => "check",
+                        3 => "scan",
+                        4 => "exit",
+                        5 => {
+                            if is_pop {
+                                "dismiss"
+                            } else {
+                                "close"
+                            }
+                        }
+                        _ => "open",
+                    }
+                    .into()
+                }
+                _ => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+            }
+            if !id.is_empty() {
+                if matches!(id.as_str(), "check" | "scan" | "compare") {
+                    start = None
+                }
+                match app.act(h, &id) {
+                    Ok(true) => break,
+                    Err(e) => {
+                        app.status = e.to_string();
+                        alert(&app.status)
+                    }
+                    _ => {}
+                }
+            }
+            if page != app.page {
+                page = app.page;
+                c = Canvas::new(page.size().0, page.size().1);
+                c.place(h, false)
+            }
+            if style != app.glass {
+                style = app.glass;
+                glass(h, style);
+                glass(pop, style)
+            }
+            if app.visible {
+                if IsIconic(h) == 0 {
+                    app.render(&mut c, page);
+                    c.show(h, style)
+                }
+                if IsWindowVisible(h) == 0 {
+                    ShowWindow(h, SW_SHOW);
+                    SetForegroundWindow(h);
+                }
+            } else if IsWindowVisible(h) != 0 {
+                ShowWindow(h, SW_HIDE);
+            }
+            if app.toast {
+                app.render(&mut mini, Toast);
+                mini.show(pop, style);
+                if IsWindowVisible(pop) == 0 {
+                    ShowWindow(pop, SW_SHOWNOACTIVATE);
+                }
+            } else if IsWindowVisible(pop) != 0 {
+                ShowWindow(pop, SW_HIDE);
+            }
+        }
+        DestroyWindow(pop);
+        DestroyWindow(h);
+        Ok(())
+    }
+}
+
+#[test]
+fn previews() {
+    let mut a = App::new(true);
+    a.table();
+    a.data = [
+        vec![106, 88, 93, 128, 96],
+        vec![195, 120, 183, 182, 133],
+        vec![68, 72, 68, 67, 75],
+    ];
+    a.alt = "ALT13".into();
+    a.when = clock();
+    a.tick = 1;
+    a.progress = 100;
+    a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 16".into();
+    a.tg_version = "v1.12.0 / актуально".into();
+    for (page, name) in [
+        (Main, "preview"),
+        (Setup, "installer"),
+        (Toast, "notification"),
+        (Updates, "update"),
+        (Table, "compare"),
+        (Folders, "folders"),
+    ] {
+        a.progress = if page == Setup { 0 } else { 100 };
+        a.status = match page {
+            Setup => "Активный профиль продолжит работать.",
+            Updates => "Для проверки нужен доступ через Git или GitHub CLI.",
+            _ => "ALT13 · Все тесты пройдены",
+        }
+        .into();
+        let (x, y) = page.size();
+        let mut c = Canvas::new(x, y);
+        a.render(&mut c, page);
+        assert!(!c.hits.is_empty());
+        c.snap(name);
+    }
+}
+#[test]
+#[ignore]
+fn live() -> Result<()> {
+    let mut p = Profile::load()?;
+    p.detect()?;
+    println!("{} {} {}", sid()?, p.root.display(), p.alt);
+    let pid = active(&p.root)?.context("Нет процесса")?;
+    println!("title {}", title(pid));
+    println!("{:?}", measure(&p.alt, 5, 0, 85)?);
+    println!("{:?} {:?} {:?}", latest(), tg_release(), check_app());
+    Ok(())
+}

@@ -130,7 +130,7 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         1 => "/trayopen",
         2 => "/traycheck",
         3 => "/trayscan",
-        4 => quit(),
+        4 => "/trayexit",
         _ => return 0,
     };
     ShellExecuteW(

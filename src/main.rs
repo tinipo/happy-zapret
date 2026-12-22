@@ -1,0 +1,504 @@
+#![windows_subsystem = "windows"]
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    env, fs,
+    io::Write,
+    os::windows::{fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf as P},
+    process::Command,
+    ptr::{null, null_mut},
+    sync::{LazyLock, Mutex},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+mod bench;
+use bench::*;
+mod setup;
+use setup::*;
+mod net;
+use net::*;
+mod ui;
+const NAME: &str = "happy zapret";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+fn w(t: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    t.as_ref().encode_wide().chain([0]).collect()
+}
+fn string(a: &[u16]) -> String {
+    String::from_utf16_lossy(a.split(|i| *i == 0).next().unwrap())
+}
+fn known(id: &windows_sys::core::GUID) -> P {
+    unsafe {
+        let mut p = null_mut();
+        assert_eq!(SHGetKnownFolderPath(id, 0, null_mut(), &mut p), 0);
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1
+        }
+        let s = string(std::slice::from_raw_parts(p, n));
+        CoTaskMemFree(p.cast());
+        P::from(s)
+    }
+}
+fn vault() -> P {
+    known(&FOLDERID_ProgramFiles).join(NAME)
+}
+fn exe() -> P {
+    vault().join("happy zapret.exe")
+}
+fn home() -> P {
+    known(&FOLDERID_LocalAppData).join("Zapret Watch")
+}
+fn sys(s: &str) -> P {
+    known(&FOLDERID_System).join(s)
+}
+fn hidden(path: impl AsRef<Path>) -> Command {
+    let mut c = Command::new(path.as_ref());
+    c.creation_flags(0x08000000);
+    c
+}
+fn stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+fn clock() -> String {
+    let mut t = SYSTEMTIME::default();
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "{:02}.{:02} {:02}:{:02}:{:02}",
+        t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond
+    )
+}
+fn read(p: impl AsRef<Path>) -> String {
+    String::from_utf8_lossy(&fs::read(p).unwrap_or_default())
+        .trim_start_matches('\u{feff}')
+        .to_owned()
+}
+fn atomic(p: P, s: impl AsRef<[u8]>) -> Result<()> {
+    let f = p.with_extension(format!("{}.tmp", stamp()));
+    let mut out = fs::File::create_new(&f)?;
+    out.write_all(s.as_ref())?;
+    drop(out);
+    fs::rename(f, p)?;
+    Ok(())
+}
+fn log(p: P, s: &str) {
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{}  {s}", clock());
+    }
+}
+fn ask(s: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            w(s).as_ptr(),
+            w(NAME).as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        ) == IDYES
+    }
+}
+fn alert(s: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            w(s).as_ptr(),
+            w(NAME).as_ptr(),
+            MB_OK | MB_SETFOREGROUND,
+        );
+    }
+}
+fn same(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+fn processes(name: &str) -> Vec<(u32, P)> {
+    unsafe {
+        let snap = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as _;
+        let mut more = Process32FirstW(snap.0, &mut e);
+        let mut list = vec![];
+        while more != 0 {
+            if string(&e.szExeFile).eq_ignore_ascii_case(name) {
+                let p = Handle(OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    e.th32ProcessID,
+                ));
+                let mut b = [0; 4096];
+                let mut len = b.len() as u32;
+                QueryFullProcessImageNameW(p.0, 0, b.as_mut_ptr(), &mut len);
+                list.push((e.th32ProcessID, P::from(string(&b))));
+            }
+            more = Process32NextW(snap.0, &mut e);
+        }
+        list
+    }
+}
+fn terminate(pid: u32, path: &Path) -> Result<()> {
+    unsafe {
+        let h = Handle(OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | 0x100000,
+            0,
+            pid,
+        ));
+        let mut b = [0; 4096];
+        let mut n = 4096;
+        ensure!(
+            QueryFullProcessImageNameW(h.0, 0, b.as_mut_ptr(), &mut n) != 0
+                && same(&P::from(string(&b)), path),
+            "Процесс изменился"
+        );
+        ensure!(
+            TerminateProcess(h.0, 0) != 0 && WaitForSingleObject(h.0, 4500) == 0,
+            "Не удалось остановить процесс"
+        );
+        Ok(())
+    }
+}
+fn title(pid: u32) -> String {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+        let (pid, s) = &mut *(l as *mut (u32, String));
+        let mut p = 0;
+        GetWindowThreadProcessId(h, &mut p);
+        if p == *pid {
+            let mut b = [0; 512];
+            GetWindowTextW(h, b.as_mut_ptr(), 512);
+            let t = string(&b);
+            if t.contains("general") {
+                *s = t;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut pair = (pid, String::new());
+    unsafe {
+        EnumWindows(Some(cb), &mut pair as *mut _ as _);
+    }
+    pair.1
+}
+fn short(s: &str) -> &str {
+    s.strip_prefix("general (")
+        .unwrap_or(s)
+        .trim_end_matches(')')
+}
+fn active(root: &Path) -> Result<Option<u32>> {
+    let list = processes("winws2.exe");
+    ensure!(
+        list.len() <= 1 && processes("winws.exe").is_empty(),
+        "Работает другой zapret"
+    );
+    if let Some((id, p)) = list.first() {
+        ensure!(
+            same(p, &root.join(r"bin\winws2.exe")),
+            "Запущена другая копия zapret"
+        );
+        Ok(Some(*id))
+    } else {
+        Ok(None)
+    }
+}
+fn cancelled() -> Result<()> {
+    ensure!(
+        !*FIXED || !home().join("cancel").exists(),
+        "Проверка отменена"
+    );
+    Ok(())
+}
+static FIXED: LazyLock<bool> = LazyLock::new(|| env::args().nth(1).as_deref() == Some("/fixed"));
+static STATUS: Mutex<String> = Mutex::new(String::new());
+fn report(n: i32, msg: &str, row: &str) {
+    let msg = msg.replace(['\r', '\n'], " ");
+    let out = format!("{n}\n{msg}\n{row}\n{}", clock());
+    if *FIXED {
+        log(vault().join("service.log"), &msg);
+        let _ = atomic(vault().join("result.txt"), out);
+    } else {
+        log(home().join("watch.log"), &msg);
+        *STATUS.lock().unwrap() = out;
+    }
+}
+#[derive(Clone, Default)]
+struct Profile {
+    root: P,
+    alt: String,
+    owned: u32,
+}
+impl Profile {
+    fn load() -> Result<Self> {
+        let s = read(vault().join("active.txt"));
+        let mut l = s.lines();
+        let root = P::from(l.next().unwrap_or(""));
+        let alt = l.next().unwrap_or("").to_string();
+        ensure!(
+            root.starts_with(vault())
+                && root
+                    .components()
+                    .all(|c| c != std::path::Component::ParentDir)
+                && valid(&root)
+                && profiles(&root).contains(&alt),
+            "Проверьте папку zapret"
+        );
+        safe(&root)?;
+        Ok(Self {
+            root,
+            alt,
+            owned: 0,
+        })
+    }
+    fn save(&self) -> Result<()> {
+        atomic(
+            vault().join("active.txt"),
+            format!("{}\r\n{}\r\n", self.root.display(), self.alt),
+        )
+    }
+    fn detect(&mut self) -> Result<()> {
+        if let Some(id) = active(&self.root)? {
+            let t = title(id);
+            if let Some(a) = profiles(&self.root).into_iter().find(|a| t.ends_with(a)) {
+                self.alt = a
+            } else {
+                ensure!(t.is_empty(), "Профиль изменён извне")
+            }
+        }
+        Ok(())
+    }
+    fn stop(&self) -> Result<()> {
+        if let Some(id) = active(&self.root)? {
+            ensure!(
+                id == self.owned || title(id).ends_with(&self.alt),
+                "Профиль изменён извне"
+            );
+            terminate(id, &self.root.join(r"bin\winws2.exe"))?;
+            thread::sleep(ms(350));
+        }
+        Ok(())
+    }
+    fn start(&mut self, a: &str) -> Result<()> {
+        ensure!(
+            profiles(&self.root).iter().any(|x| x == a) && active(&self.root)?.is_none(),
+            "Профиль недоступен или zapret уже работает"
+        );
+        self.alt = a.to_owned();
+        let mut cmd = hidden(sys("cmd.exe"))
+            .current_dir(&self.root)
+            .env("NO_UPDATE_CHECK", "1")
+            .args(["/d", "/c"])
+            .raw_arg(format!("\"\"{a}.bat\"\""))
+            .spawn()?;
+        let t = Instant::now();
+        while cmd.try_wait()?.is_none() {
+            if t.elapsed() > ms(12500) {
+                cmd.kill()?;
+                bail!("Истекло время запуска")
+            }
+            thread::sleep(ms(100));
+        }
+        thread::sleep(ms(1250));
+        self.owned = active(&self.root)?.context("ALT не запустился")?;
+        Ok(())
+    }
+    fn complete(&self, s: &Series, msg: &str) -> Result<()> {
+        cancelled()?;
+        ensure!(active(&self.root)?.is_some(), "zapret остановлен");
+        self.save()?;
+        report(
+            100,
+            &format!("{} · {msg}", short(&self.alt)),
+            &row(&self.alt, s),
+        );
+        Ok(())
+    }
+    fn check(&mut self) -> Result<()> {
+        let a = self.alt.clone();
+        if active(&self.root)?.is_none() {
+            report(3, "Запускаю zapret", "");
+            if self.start(&a).is_err() {
+                return self.scan("scan");
+            }
+        }
+        for i in 0..2 {
+            let s = measure(&a, 5, 4 + 47 * i, 42)?;
+            if score(&s) >= 0 && active(&self.root)?.is_some() {
+                return self.complete(
+                    &s,
+                    if s[2].contains(&-1) {
+                        "Сбои Cloudflare"
+                    } else {
+                        "Все тесты пройдены"
+                    },
+                );
+            }
+            if i == 0 {
+                report(48, "Ошибка подключения · повторяю проверку", "");
+                thread::sleep(ms(2200))
+            }
+        }
+        ensure!(online(), "Сеть недоступна · профиль сохранён");
+        report(3, "Ошибка · начинаю подбор ALT", "");
+        self.scan("scan")
+    }
+    fn scan(&mut self, mode: &str) -> Result<()> {
+        let old = self.alt.clone();
+        let result = self.try_scan(mode, &old);
+        if result.is_err() {
+            self.stop()?;
+            self.start(&old)?;
+            self.save()?
+        }
+        result
+    }
+    fn try_scan(&mut self, mode: &str, old: &str) -> Result<()> {
+        let list = profiles(&self.root);
+        if let Some(a) = list.iter().find(|x| short(x) == mode) {
+            self.stop()?;
+            self.start(a)?;
+            let s = measure(a, 5, 8, 80)?;
+            return self.complete(&s, "Выбран вручную");
+        }
+        let mut rows = vec![];
+        let mut prior = Series::default();
+        let mut candidates = vec![];
+        for (i, a) in list.iter().enumerate() {
+            cancelled()?;
+            let p = 5 + (75 * i / list.len()) as i32;
+            report(
+                p,
+                &format!("Подбор {} из {} · {}", i + 1, list.len(), short(a)),
+                "",
+            );
+            self.stop()?;
+            if self.start(a).is_err() {
+                rows.push(short(a).to_string());
+                continue;
+            }
+            let s = measure(a, 3, p, 2)?;
+            if active(&self.root)?.is_none() {
+                rows.push(short(a).to_string());
+                continue;
+            }
+            rows.push(row(a, &s));
+            if a == old {
+                prior = s.clone()
+            }
+            if score(&s) >= 0 {
+                candidates.push((score(&s), a, !s[2].contains(&-1)))
+            }
+        }
+        cancelled()?;
+        if mode == "compare" {
+            self.stop()?;
+            self.start(old)?;
+            atomic(vault().join("comparison.txt"), rows.join("\n"))?;
+            return self.complete(&prior, "Сравнение завершено");
+        }
+        candidates.sort_by_key(|x| x.0);
+        for (i, (_, a, _)) in candidates.iter().enumerate() {
+            cancelled()?;
+            self.stop()?;
+            if self.start(a).is_err() {
+                continue;
+            }
+            let s = measure(a, 5, 86, 10)?;
+            if score(&s) >= 0
+                && active(&self.root)?.is_some()
+                && (!s[2].contains(&-1) || !candidates[i + 1..].iter().any(|x| x.2))
+            {
+                return self.complete(&s, "Подбор завершён");
+            }
+        }
+        bail!("Нет рабочего ALT · возвращаю {}", short(old))
+    }
+}
+fn main() {
+    if let Err(e) = run() {
+        if *FIXED {
+            report(-1, &format!("{e:#}"), "")
+        } else {
+            alert(&format!("{e:#}"))
+        }
+        std::process::exit(1)
+    }
+}
+fn run() -> Result<()> {
+    let args: Vec<_> = env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("");
+    let arg = args.get(2).map(String::as_str).unwrap_or("");
+    if mode == "/setup" || mode == "/fixed" {
+        ensure!(
+            unsafe { IsUserAnAdmin() } != 0,
+            "Нужны права администратора"
+        );
+        env::set_var(
+            "PATH",
+            env::join_paths([
+                sys(""),
+                known(&FOLDERID_Windows),
+                sys(r"WindowsPowerShell\v1.0"),
+            ])?,
+        );
+        let gate = Handle(unsafe {
+            CreateMutexW(
+                null(),
+                0,
+                w(format!(r"Local\HappyZapretJob-{}", sid()?)).as_ptr(),
+            )
+        });
+        ensure!(
+            matches!(
+                unsafe { WaitForSingleObject(gate.0, if mode == "/setup" { 240000 } else { 0 }) },
+                0 | 128
+            ),
+            "Уже идёт проверка"
+        );
+        if mode == "/setup" {
+            return install(arg);
+        }
+        ensure!(
+            same(&env::current_exe()?, &exe()) && read(vault().join("ready")).trim() == sid()?,
+            "Установка недоступна"
+        );
+        let mut p = Profile::load()?;
+        p.detect()?;
+        report(1, "Проверяю профиль…", "");
+        return match arg {
+            "check" => p.check(),
+            "scan" => p.scan(&read(home().join("mode.txt"))),
+            "clean" => cleanup(&p),
+            "update" => update(&mut p),
+            "import" => import(&mut p, args.get(3).context("Укажите папку")?),
+            _ => bail!("Неизвестная задача"),
+        };
+    }
+    fs::create_dir_all(home())?;
+    ui::run(mode)
+}
+
+mod draw;
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetGetConnectedState(flags: *mut u32, reserved: u32) -> i32;
+}
+fn network_available() -> bool {
+    unsafe { InternetGetConnectedState(&mut 0, 0) != 0 }
+}
