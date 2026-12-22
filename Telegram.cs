@@ -12,11 +12,8 @@ using System.Windows.Controls;
 using System.Windows;
 using System.Text.RegularExpressions;
 partial class Watch {
-#if SHARE
  static string tgPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Zapret Watch\TgWsProxy_windows.exe");
-#else
- static string tgPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@"Downloads\TgWsProxy_windows.exe");
-#endif
+
  const string releases="https://github.com/Flowseal/tg-ws-proxy/releases/latest";
  TextBlock tgStatus,tgVersion,tgPop;
  Button tgButton;

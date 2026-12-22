@@ -1,6 +1,7 @@
-#if SHARE
+
 using System;
 using System.IO;
+using System.Linq;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
@@ -39,23 +40,41 @@ partial class Watch {
  dynamic link=sh.CreateShortcut(Path.Combine(Environment.GetFolderPath(folder),"happy zapret.lnk"));
  link.TargetPath=helper;link.Arguments=args;link.WorkingDirectory=vault;link.IconLocation=helper+",0";link.Save();
  }
+ static void LegacyProxy(){
+ if(File.Exists(tgPath))return;
+ string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@"Downloads\TgWsProxy_windows.exe");
+ if(!File.Exists(path)||!File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"TgWsProxy\config.json")))return;
+ try{
+ var bytes=File.ReadAllBytes(path);
+ Verify(bytes,TgHash);
+ tgPath=path;
+ }catch(UnauthorizedAccessException){}catch(IOException){}
+ }
  static bool FirstRun(){
  try{
- if(Installed()){ProtectedState();return true;}
+ if(Installed()){if(!UpgradeIfNeeded())return false;
+ try{ProtectedState();}catch(Exception){
+ if(Environment.GetCommandLineArgs().Contains("/startup"))throw;
+ var replacement=PickFolder(false);
+ if(replacement==null||!LaunchAdmin(helper,"/import \""+replacement+"\""))return false;
+ ProtectedState();Save();
+ }
+ return true;}
  if(!Environment.Is64BitOperatingSystem||Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE")!="AMD64")throw new Exception("Требуется Windows x64.");
  if(Directory.Exists(vault))throw new Exception("В Program Files уже есть happy zapret. Проверьте прежнюю установку.");
- if(Process.GetProcessesByName("winws").Length+Process.GetProcessesByName("winws2").Length!=0)throw new Exception("Перед первой установкой закройте уже запущенный zapret.");
- if(MessageBox.Show("Скачать zapret 2.0.0 с GitHub (Flowseal) и установить happy zapret в Program Files? Будут созданы ярлык на рабочем столе и две задачи Windows для запуска и подбора ALT. Для установки нужны права администратора.","happy zapret",MessageBoxButtons.YesNo)!=System.Windows.Forms.DialogResult.Yes)return false;
+ var source=PickFolder(true);if(source==null)return false;
+ if(source.Length==0)source=null;
+ while(Process.GetProcessesByName("winws").Length+Process.GetProcessesByName("winws2").Length!=0){
+ if(MessageBox.Show("Папка выбрана. Закройте уже запущенный zapret, чтобы не запускать два экземпляра. Затем нажмите «Повтор».","happy zapret",MessageBoxButtons.RetryCancel)!=System.Windows.Forms.DialogResult.Retry)return false;
+ }
+ if(MessageBox.Show((source==null?"Скачать zapret 2.0.0 с GitHub (Flowseal)":"Скопировать сборку из "+source)+" и установить happy zapret в Program Files? Будут созданы ярлык и две задачи Windows для запуска и подбора ALT.","happy zapret",MessageBoxButtons.YesNo)!=System.Windows.Forms.DialogResult.Yes)return false;
  bool tg=Process.GetProcessesByName("TgWsProxy_windows").Length==0&&MessageBox.Show("Скачать и запускать TGWSProxy 1.12.0 для Telegram? При первом запуске подтвердите подключение в Telegram.","happy zapret",MessageBoxButtons.YesNo)==System.Windows.Forms.DialogResult.Yes;
- DownloadZap();
+ if(source==null)DownloadZap();
  if(tg){try{DownloadTG();}catch(Exception e){MessageBox.Show("TGWSProxy не загружен. "+e.Message);}}
- if(!SetupOnce())return false;
- ProtectedState();Save();Shortcut(Environment.SpecialFolder.Desktop,"");
+ if(!SetupOnce(source))return false;
+ ProtectedState();Save();Shortcut(Environment.SpecialFolder.Desktop,"");Shortcut(Environment.SpecialFolder.Programs,"");
  if(MessageBox.Show("Запускать happy zapret при входе в Windows?","happy zapret",MessageBoxButtons.YesNo)==System.Windows.Forms.DialogResult.Yes)Shortcut(Environment.SpecialFolder.Startup,"/startup");
  return true;
  }catch(Exception e){MessageBox.Show(e.Message,"happy zapret");return false;}
  }
 }
-#endif
-
-

@@ -13,11 +13,7 @@ using System.Security.Principal;
 using System.Windows.Forms;
 partial class Watch {
  static string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Zapret Watch");
-#if SHARE
  static string original=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),@"happy zapret\zapret");
-#else
- static string original=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@"Downloads\zapret-discord-youtube-1.10.3");
-#endif
  static string state=home+@"\active.txt", log=home+@"\watch.log", status=home+@"\status.txt", cancel=home+@"\cancel";
  static string root,alt;
  static bool worker,testing;
@@ -38,7 +34,8 @@ partial class Watch {
  }
  static string Short(string a){return a.Replace("general (","").TrimEnd(')');}
  static string VersionOf(string dir){return Regex.Match(File.ReadAllText(dir+@"\service.bat"),@"LOCAL_VERSION=([\w.]+)").Groups[1].Value;}
- static string[] Choices(){return Directory.GetFiles(root,"general*.bat").Select(x=>Path.GetFileNameWithoutExtension(x)).Where(x=>Regex.IsMatch(x,@"^general \(ALT\d*\)$")).OrderBy(x=>x.Length).ThenBy(x=>x).ToArray();}
+ static string[] Choices(){return Profiles(root);}
+ static string[] Profiles(string folder){return Directory.GetFiles(folder,"general*.bat").Select(x=>Path.GetFileNameWithoutExtension(x)).Where(x=>Regex.IsMatch(x,@"^general \(ALT\d*\)$")).OrderBy(x=>x.Length).ThenBy(x=>x).ToArray();}
  [DllImport("kernel32.dll")]static extern IntPtr OpenProcess(int access,bool inherit,int id);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]static extern bool QueryFullProcessImageName(IntPtr h,int f,StringBuilder b,ref int n);
  [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);
@@ -201,17 +198,9 @@ partial class Watch {
  Report("Ошибка "+Short(alt)+" · начинаю подбор ALT",3);Thread.Sleep(1400);
  if(Admin())Scan();else Elevate("scan");
  }
- static void Elevate(string job){if(Installed()){Scheduled(job);return;} if(job=="check"||job=="scan"){if(!SetupOnce())throw new Exception("Настройка отменена");Scheduled(job);return;}
- Report("Нужны права администратора для управления zapret",4);
- File.Delete(status);
- using(var p=Process.Start(new ProcessStartInfo(Application.ExecutablePath,"/worker "+job){UseShellExecute=true,Verb="runas",WorkingDirectory=home})){
- string last="";
- do{try{var l=File.ReadAllLines(status);if(l.Length>=2&&l[1]!=last){last=l[1];ui.Post(last,int.Parse(l[0]),l.Length>2?l[2]:"");}}catch{}}
- while(!p.WaitForExit(180));
- LoadState();
- if(File.Exists(status)){var l=File.ReadAllLines(status);if(l.Length>=2)ui.Post(l[1],int.Parse(l[0]),l.Length>2?l[2]:"");}
- else throw new Exception("Помощник завершился без результата");
- }
+ static void Elevate(string job){
+ if(!Installed())throw new Exception("Запустите установщик happy zapret.");
+ Scheduled(job);
  }
 }
 

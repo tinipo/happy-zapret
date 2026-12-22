@@ -107,7 +107,7 @@ partial class Watch:Window {
  void Toggle(){
  try{
  if(File.Exists(startup))File.Delete(startup);
- else{dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));dynamic link=shell.CreateShortcut(startup);link.TargetPath=Forms.Application.ExecutablePath;link.WorkingDirectory=home;link.Arguments="/startup";link.Save();}
+ else{dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));dynamic link=shell.CreateShortcut(startup);link.TargetPath=helper;link.WorkingDirectory=vault;link.Arguments="/startup";link.Save();}
  auto.Content=AutoLabel();
  }catch(Exception e){MessageBox.Show(e.Message);}
  }
@@ -117,7 +117,7 @@ partial class Watch:Window {
  var c=Surface(this,720,610);var area=SystemParameters.WorkArea;double scale=Math.Min(1,Math.Min((area.Height-10)/610,area.Width/720));Width*=scale;Height*=scale;
  c.MouseLeftButtonDown+=(s,e)=>{if(e.ButtonState==MouseButtonState.Pressed)DragMove();};
  Icon=Imaging.CreateBitmapSourceFromHIcon(System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath).Handle,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());Put(c,new Image{Source=Icon},25,9,34,34); T(c,"happy zapret",69,18,160,26,17).FontWeight=FontWeights.Bold;
- build=T(c,"",229,20,115,22,14,187);Button setup=null; setup=B(c,Installed()?"[+] Запуск настроен":"Настроить запуск",325,9,174,34,async ()=>{if(!busy&&!Installed()){try{if(await Task.Run(()=>SetupOnce())){setup.Content="[+] Запуск настроен";setup.IsEnabled=false;}}catch(Exception err){MessageBox.Show(err.Message);}}},2); setup.IsEnabled=!Installed();poll.Tick+=(s,e)=>{if(setup.IsEnabled&&Installed()){setup.Content="[+] Запуск настроен";setup.IsEnabled=false;}}; clock=T(c,"",508,20,92,24,14,213);
+ build=T(c,"",229,20,115,22,14,187);var choose=B(c,"Выбрать папку…",325,9,174,34,SelectFolder,2);choose.ToolTip="Найти сборку zapret или указать путь вручную"; clock=T(c,"",508,20,92,24,14,213);
  B(c,"─",608,7,40,38,()=>WindowState=WindowState.Minimized,2);B(c,"╳",655,7,40,38,()=>Hide(),2);
  R(c,26,55,668,1,80);
  T(c,"ПРОФИЛЬ   /   HTTPS",28,78,355,22,14,188);
@@ -224,20 +224,21 @@ partial class Watch:Window {
  }
  [STAThread]static int Main(string[] args){
  ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
- if(args.Length==2&&args[0]=="/fixed")return FixedJob(args[1]); Directory.CreateDirectory(home);LoadState();if(args.Contains("/setup"))return Install();
+ if(args.Length==2&&args[0]=="/fixed")return FixedJob(args[1]); Directory.CreateDirectory(home);LoadState();if(args.Length==2&&args[0]=="/import")return Import(args[1]);
+ if(args.Length==1&&args[0]=="/upgrade")return Upgrade();
+ if(args.Length>0&&args[0]=="/setup")return Install(args.Length==2?args[1]:null);
 
  if(args.Contains("/test")){
  testing=true;Detect();Console.WriteLine(root+" "+alt+" "+Choices().Length);
  if(Test(0,1)<0)return 2;
  Console.WriteLine(Latest()+" "+latest);Prepare(args[1],args[2]);return 0;
  }
- if(args.Length==2&&args[0]=="/worker"){
- worker=true;try{if(!Admin())throw new Exception("Нет прав администратора");RunJob(args[1]);return 0;}catch(Exception ex){Report(ex.Message,-1);return 1;}}
  bool first;show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ZapretWatchOpen_"+Environment.UserName,out first);
- bool autoStart=args.Contains("/startup",StringComparer.OrdinalIgnoreCase); if(!first){if(!autoStart)show.Set();return 0;}
-#if SHARE
+ bool autoStart=args.Contains("/startup",StringComparer.OrdinalIgnoreCase); if(!first){if(!autoStart){show.Set();if(!Same(Forms.Application.ExecutablePath,helper)&&NeedsUpgrade())MessageBox.Show("Закройте happy zapret через «Выход» в трее и снова запустите установщик.","happy zapret");}return 0;}
+
  if(!FirstRun())return 0;
-#endif
+ if(File.Exists(Path.Combine(home,"legacy-proxy.enabled")))LegacyProxy();
+
  app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
  ui=new Watch();
  if(!autoStart)ui.OpenWindow();

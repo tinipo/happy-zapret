@@ -24,40 +24,33 @@ partial class Watch {
  task.Settings.DisallowStartIfOnBatteries=false;task.Settings.StopIfGoingOnBatteries=false;
  task.Settings.AllowDemandStart=true;task.Settings.ExecutionTimeLimit="PT20M";
  dynamic act=task.Actions.Create(0);act.Path=helper;act.WorkingDirectory=vault;act.Arguments="/fixed "+job;
- if(testing){Console.WriteLine(task.XmlText);return;} folder.RegisterTaskDefinition(NameFor(job),task,2,Sid(),null,3,"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;"+Sid()+")");
+ if(testing){Console.WriteLine(task.XmlText);return;} folder.RegisterTaskDefinition(NameFor(job),task,6,Sid(),null,3,"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;"+Sid()+")");
  }
-#if !SHARE
- static void CopyFiles(string dest){
- using(var sr=new StreamReader(typeof(Watch).Assembly.GetManifestResourceStream("manifest")))
- using(var sha=SHA256.Create()){
- string line;
- while((line=sr.ReadLine())!=null){
- string rel=line.Substring(65),file=Path.Combine(dest,rel);
- Directory.CreateDirectory(Path.GetDirectoryName(file));
- byte[] bytes=File.ReadAllBytes(Path.Combine(original,rel));
- if(BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","")!=line.Substring(0,64))throw new Exception("Изменён файл "+rel);
- File.WriteAllBytes(file,bytes);
- }}
- }
-#endif
- static int Install(){
+
+ static int Install(string source){
+ bool created=false;
  try{
  if(!Admin())return 2;
  if(Installed())return 0;
  if(Directory.Exists(vault))throw new Exception("Папка уже существует: "+vault);
- Directory.CreateDirectory(vault);
+ if(source!=null&&!Trust(source))return 1;
+ Directory.CreateDirectory(vault);created=true;
  File.Copy(Application.ExecutablePath,helper);
- CopyFiles(vault+@"\zapret");
- string name=File.Exists(vault+@"\zapret\"+alt+".bat")&&System.Text.RegularExpressions.Regex.IsMatch(alt,@"^general \(ALT\d*\)$")?alt:"general (ALT11)";
+ if(source!=null)CopyLocal(source,vault+@"\zapret");else CopyFiles(vault+@"\zapret");
+ string name=ProfileOrDefault(vault+@"\zapret",alt);
  File.WriteAllLines(vault+@"\active.txt",new[]{vault+@"\zapret",name});
  Register("check");Register("scan");
  File.WriteAllText(ready,Sid());return 0;
- }catch(Exception e){MessageBox.Show(e.Message,"happy zapret");return 1;}
+  }catch(Exception e){
+ if(created&&!File.Exists(ready)){
+ try{Directory.Move(vault,vault+".incomplete-"+Guid.NewGuid().ToString("N"));}catch(IOException){}
  }
- static bool SetupOnce(){
- using(var p=Process.Start(new ProcessStartInfo(Application.ExecutablePath,"/setup"){UseShellExecute=true,Verb="runas",WorkingDirectory=Environment.SystemDirectory})){
- p.WaitForExit();return p.ExitCode==0&&Installed();
- }}
+ MessageBox.Show(e.Message,"happy zapret");return 1;
+ }
+ }
+ static bool SetupOnce(string source){
+ return LaunchAdmin(Application.ExecutablePath,source==null?"/setup":"/setup \""+source+"\"")&&Installed();
+ }
  static void ProtectedState(){
  string[] lines=File.ReadAllLines(vault+@"\active.txt");
  root=lines[0];alt=lines[1];
@@ -74,12 +67,6 @@ partial class Watch {
  Environment.SetEnvironmentVariable("PATH",Environment.SystemDirectory+";"+Environment.GetFolderPath(Environment.SpecialFolder.Windows)+";"+Environment.SystemDirectory+@"\WindowsPowerShell\v1.0");
  ProtectedState();
  if(job=="clean"){Cleanup();return 0;}
- if(job=="scan"||job=="update"){
- var saved=root;var profile=alt;
- try{Active();}catch{
- root=original;var oldProcess=Active();if(oldProcess!=null){var known=Choices().FirstOrDefault(n=>oldProcess.MainWindowTitle.EndsWith(n,StringComparison.OrdinalIgnoreCase));if(known==null)throw new Exception("Неизвестный профиль");alt=known;Stop();}
- root=saved;if(!Choices().Contains(alt))alt=profile;Save();
- }}
  RunJob(job);return 0;
  }catch(Exception e){Report(e.Message,-1);return 1;}
  finally{gate.ReleaseMutex();}
