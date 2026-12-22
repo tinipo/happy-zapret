@@ -92,7 +92,7 @@ partial class Watch {
  try{
  tgLocal=ReadTgVersion();tgUpgrade="проверяю…";if(run)tgResult="Проверяю прокси…";TgView();
  var remote=Task.Run(()=>{try{return LatestTg(tgLocal);}catch{return "нет связи с GitHub";}});
- if(run){try{tgResult=await Task.Run(()=>LocalTest());}catch{tgResult="Ошибка запуска или подключения";}TgView();}
+ if(run){try{tgResult=await Task.Run(()=>LocalTest());}catch{tgResult="Ошибка запуска или подключения";}TgView();try{File.WriteAllText(Path.Combine(home,"telegram-status.txt"),tgResult);}catch{}}
  tgUpgrade=await remote;tgNew=tgUpgrade.StartsWith("доступна");TgView();
  try{File.AppendAllText(log,DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+"  TGWSProxy "+tgLocal+" · "+tgResult+" · "+tgUpgrade+Environment.NewLine);}catch{}
  }catch{tgStatus.Text=tgPop.Text="TGWSProxy · ошибка проверки";}

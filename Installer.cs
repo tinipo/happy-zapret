@@ -70,12 +70,11 @@ partial class Watch {
  Title="happy zapret · Установка";WindowStartupLocation=WindowStartupLocation.CenterScreen;
  var c=page=Surface(this,660,534);
  var area=SystemParameters.WorkArea;double scale=Math.Min(1,Math.Min((area.Height-8)/534,area.Width/660));Width*=scale;Height*=scale;
- c.Background=new SolidColorBrush(Color.FromArgb(188,8,8,11));
  c.MouseLeftButtonDown+=(s,e)=>{if(e.ButtonState==MouseButtonState.Pressed)DragMove();};
  Icon=Imaging.CreateBitmapSourceFromHIcon(System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath).Handle,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
  Put(c,new Image{Source=Icon},24,11,32,32);
  T(c,"happy zapret",67,18,173,26,17).FontWeight=FontWeights.Bold;
- T(c,"SETUP   /   1.2",434,20,155,25,14,192);
+ T(c,"SETUP   /   1.3",434,20,155,25,14,192);
  close=B(c,"╳",600,7,40,40,()=>Close(),2);R(c,26,55,608,1,80);
  head=T(c,"Подготовка",24,81,403,54,32,255,false);head.FontWeight=FontWeights.SemiBold;
  subtitle=T(c,"Ищу установленную сборку…",27,142,393,70,15,212,false);
@@ -175,7 +174,7 @@ partial class Watch {
  completed=true;head.Text="Всё готово";subtitle.Text="Ярлыки добавлены на рабочий стол и в меню «Пуск».";
  sourcePath.Text=CurrentCopy();sourcePath.ToolTip=sourcePath.Text;sourceLabel.Text="ZAPRET   /   РАБОЧАЯ КОПИЯ";
  note.Text=External(CurrentCopy())?"Запущен другой zapret. Приложение дождётся его закрытия, не прерывая соединение.":"Настройки можно изменить в главном окне.";
- Message(warn==""?"happy zapret 1.2 установлен":warn,100);
+ Message(warn==""?"happy zapret 1.3 установлен":warn,100);
  install.Content="Открыть happy zapret   →";install.IsEnabled=true;
  }catch(Exception e){
  install.Content="Повторить   →";Enable(true);Message(e is System.ComponentModel.Win32Exception&&((System.ComponentModel.Win32Exception)e).NativeErrorCode==1223?"Установка отменена в окне Windows.":e.Message,0);

@@ -11,6 +11,8 @@ partial class Watch {
  string temp=Path.Combine(Path.GetTempPath(),"happy-"+Guid.NewGuid().ToString("N"));
  Directory.CreateDirectory(temp);
  try{
+ Assert(TagVersion("v1.3")==new Version(1,3,0,0)&&TagVersion("v1.10")>TagVersion("v1.9.9")&&TagVersion("v2.0-rc")==null&&TagVersion("v1.3 /x")==null,"stable numeric versions only");
+ Assert(ValidDigest(new string('f',64))&&!ValidDigest(new string('g',64))&&!ValidDigest(new string('f',63)),"strict SHA-256 format");
  string folder=Path.Combine(temp,@"zapret-3\zapret-3");
  foreach(var dir in new[]{"bin","lists","lua","utils"})Directory.CreateDirectory(Path.Combine(folder,dir));
  foreach(var file in new[]{"service.bat",@"bin\winws2.exe",@"bin\WinDivert.dll",@"lists\my-user.txt",@"utils\game_filter.enabled","unrelated.txt"})
@@ -35,6 +37,11 @@ partial class Watch {
  Assert(StageCopy("/keep",copy)==copy&&Directory.GetDirectories(vault).Length==1,"reuse valid working copy");
  File.Delete(Path.Combine(second,@"bin\winws2.exe"));
  Assert(!ValidFolder(second),"reject broken binary layout");
+ DeployTray();DeployTray();
+ Assert(File.ReadAllBytes(TrayPath).SequenceEqual(File.ReadAllBytes(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"happy-tray.exe"))),"embedded Rust tray install and replace");
+ bool refused=false;
+ try{VerifySetup(TrayPath,new string('0',64));}catch(Exception err){refused=err.Message.Contains("SHA-256");}
+ Assert(refused,"reject modified installer");
  int[] a={150,160,170}, b={100,100,100}, good={48,50,52}, spikes={10,50,99}, down={-1,-1,-1}, bad={50,-1,50};
  Assert(Jitter(good)==2&&Jitter(bad)==-1&&Score(a,b,good)==366&&Score(a,b,spikes)>Score(a,b,good)&&Score(a,b,bad)<Score(a,b,down)&&Score(a,bad,good)==-1,"ranking");
  }finally{Directory.Delete(temp,true);}

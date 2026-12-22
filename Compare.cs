@@ -72,7 +72,7 @@ partial class Watch {
  Window Comparison(string[] lines,Action<string> choose){
  var rows=lines.Select(Sample.Read).OrderBy(a=>a.score<0?int.MaxValue:a.score).ToArray();
  var w=new Window{Title="happy zapret · Сравнение ALT",WindowStartupLocation=WindowStartupLocation.CenterScreen,ShowInTaskbar=false,Icon=Icon};
- var canvas=Surface(w,850,672);canvas.Background=new SolidColorBrush(Color.FromArgb(230,12,12,14));
+ var canvas=Surface(w,850,672);
  var area=SystemParameters.WorkArea;double scale=Math.Min(1,Math.Min((area.Height-10)/672,area.Width/850));w.Width*=scale;w.Height*=scale;
  canvas.MouseLeftButtonDown+=(s,e)=>{if(e.ButtonState==MouseButtonState.Pressed)w.DragMove();};
  w.KeyDown+=(s,e)=>{if(e.Key==Key.Escape)w.Close();};

@@ -61,7 +61,7 @@ partial class Watch {
  try{
  if(Directory.Exists(vault)&&Linked(vault))return 8;
  if(File.Exists(ready)&&!Installed()&&System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(ready).Trim(),@"^S-1-\d+-"))return 5;
- foreach(var f in new[]{helper,ready,vault+@"\active.txt",vault+@"\service.log",vault+@"\result.txt",vault+@"\comparison.txt"}){
+ foreach(var f in new[]{helper,TrayPath,ready,vault+@"\active.txt",vault+@"\service.log",vault+@"\result.txt",vault+@"\comparison.txt"}){
  if(File.Exists(f)&&Linked(f))return 8;
  }
  string old=CurrentCopy(),dest=old;
@@ -79,8 +79,10 @@ partial class Watch {
  string backup=helper+".previous";
  if(File.Exists(backup)&&Linked(backup))return 8;
  ClosePreviousUI();
+ StopIdle();
  File.Replace(staged,helper,backup);
  }else File.Move(staged,helper);
+ DeployTray();
  ReplaceText(stateFile,dest+Environment.NewLine+selected+Environment.NewLine);
  ReplaceText(ready,Sid());
  return 0;

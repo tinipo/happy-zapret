@@ -40,14 +40,7 @@ partial class Watch:Window {
  w.WindowStyle=WindowStyle.None;w.ResizeMode=ResizeMode.NoResize;w.AllowsTransparency=true;w.Background=Brushes.Transparent;
  w.Width=width;w.Height=height;
  var c=new Canvas{Width=width,Height=height,ClipToBounds=true,Background=new SolidColorBrush(Color.FromArgb(104,0,0,0))};
- w.Content=new Viewbox{Child=c};w.SourceInitialized+=(s,e)=>{
- bool ok=false;
- try{
- var a=new Accent{State=3};var t=new Attr{Key=19,Size=Marshal.SizeOf(a)};t.Ptr=Marshal.AllocHGlobal(t.Size);
- try{Marshal.StructureToPtr(a,t.Ptr,false);ok=SetWindowCompositionAttribute(new WindowInteropHelper(w).Handle,ref t)!=0;}finally{Marshal.FreeHGlobal(t.Ptr);}
- }catch{}
- if(!ok)c.Background=new SolidColorBrush(Color.FromArgb(199,0,0,0));
- };
+ w.Content=new Viewbox{Child=c};w.SourceInitialized+=(s,e)=>Backdrop(w,c);
  Put(c,new Rectangle{Stroke=Ink(90),StrokeThickness=1,IsHitTestVisible=false},0,0,width,height);
  return c;
  }
@@ -121,7 +114,8 @@ partial class Watch:Window {
  var c=Surface(this,720,610);var area=SystemParameters.WorkArea;double scale=Math.Min(1,Math.Min((area.Height-10)/610,area.Width/720));Width*=scale;Height*=scale;
  c.MouseLeftButtonDown+=(s,e)=>{if(e.ButtonState==MouseButtonState.Pressed)DragMove();};
  Icon=Imaging.CreateBitmapSourceFromHIcon(System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath).Handle,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());Put(c,new Image{Source=Icon},25,9,34,34); T(c,"happy zapret",69,18,160,26,17).FontWeight=FontWeights.Bold;
- build=T(c,"",229,20,115,22,14,187);var choose=B(c,"Выбрать папку…",325,9,174,34,SelectFolder,2);choose.ToolTip="Найти сборку zapret или указать путь вручную"; clock=T(c,"",508,20,92,24,14,213);
+ build=T(c,"",229,20,115,22,14,187);var choose=B(c,"Выбрать папку…",315,9,152,34,SelectFolder,2);choose.ToolTip="Найти сборку zapret или указать путь вручную"; clock=T(c,"",315,80,92,24,14,213);
+ var glass=B(c,GlassLabel(),476,9,119,34,()=>ToggleGlass(),2);glassButton=glass;glass.ToolTip="Переключить размытие, прозрачный или тёмный фон";
  B(c,"─",608,7,40,38,()=>WindowState=WindowState.Minimized,2);B(c,"╳",655,7,40,38,()=>Hide(),2);
  R(c,26,55,668,1,80);
  T(c,"ПРОФИЛЬ   /   HTTPS",28,78,355,22,14,188);
@@ -141,7 +135,7 @@ partial class Watch:Window {
  R(c,26,494,668,3,44);bar=R(c,26,494,0,3,248);
  go=B(c,"Проверить сейчас",26,515,212,42,()=>Job("check"),1);
  scan=B(c,"Подобрать ALT",250,515,170,42,()=>Job("scan"));AddEye(c);
- update=B(c,"Обновления",482,515,212,42,()=>Job("latest"));
+ update=B(c,"Обновления",482,515,212,42,()=>UpdatePanel().ShowDialog());
  stop=B(c,"Отменить",250,515,220,42,()=>{File.WriteAllText(cancel,"cancel");stop.Content="Отменяю…";});stop.Visibility=Visibility.Hidden;
  auto=B(c,AutoLabel(),15,563,141,39,Toggle,2);
  B(c,"Журнал ↗",175,563,95,39,()=>Process.Start("notepad.exe","\""+log+"\""),2);
@@ -161,9 +155,9 @@ partial class Watch:Window {
  var menu=new Forms.ContextMenuStrip();menu.Items.Add("Открыть",null,(s,e)=>OpenWindow());menu.Items.Add("Проверить",null,(s,e)=>Job("check"));menu.Items.Add("Подобрать ALT",null,(s,e)=>Job("scan"));menu.Items.Add("Выход",null,(s,e)=>{if(busy){OpenWindow();return;}exit=true;app.Shutdown();});tray.ContextMenuStrip=menu;
  Closing+=(s,e)=>{if(!exit){e.Cancel=true;Hide();}};
  int ticks=0;
- poll.Tick+=(s,e)=>{if(show.WaitOne(0))OpenWindow();if(waiting&&!busy&&++ticks%10==0&&!External(root)){waiting=false;Job("check");}
+ poll.Tick+=(s,e)=>{if(show.WaitOne(0))OpenWindow();IdleTick();if(waiting&&!busy&&++ticks%10==0&&!External(root)){waiting=false;Job("check");}
  if(!waiting&&++ticks%34==0&&!busy){try{var prev=alt;Detect();RefreshTitle();if(prev!=alt)Reset();}catch{}}};poll.Start();
- anim.Tick+=(s,e)=>Frame();anim.Start();Reset();
+ anim.Tick+=(s,e)=>Frame();IsVisibleChanged+=(s,e)=>AnimationState();pop.IsVisibleChanged+=(s,e)=>AnimationState();StateChanged+=(s,e)=>AnimationState();Reset();
  }
  string last="";
  void Reset(){last=data="";quality.Text="Ожидание";when.Text="";pm.Text="";pgrade.Text=Short(alt);yt.Set(new int[0],5);dc.Set(new int[0],5);cf.Set(new int[0],5);}
@@ -184,6 +178,9 @@ partial class Watch:Window {
  else if(Jitter(z)>40)g="Cloudflare · высокий джиттер";
  else if(Median(z)>200)g="Cloudflare · высокая задержка";
  }
+ if(!restoring&&n==100&&y.Length==k&&d.Length==k&&z.Length==k&&msg.StartsWith(f[0]+" работает")){
+ try{File.WriteAllLines(LastMeasurement,new[]{root,msg,snapshot});}catch(IOException){}catch(UnauthorizedAccessException){}
+ }
  quality.Text=g;pgrade.Text=f[0]+"   /   "+g;
  pm.Text=Row("YouTube",y,k)+"\n"+Row("Discord",d,k)+"\n"+Row("Cloudflare",z,k);
  if(snapshot!=last){when.Text="Медиана HTTPS   /   "+DateTime.Now.ToString("HH:mm:ss");last=snapshot;}
@@ -194,7 +191,7 @@ partial class Watch:Window {
  percent.Text=pp.Text=n<0?"[ ! ]":n+"%";
  bar.Width=n<0?668:6.68*n;line.Width=n<0?382:3.82*n;
  var a=SystemParameters.WorkArea;pop.Left=a.Right-pop.Width-18;pop.Top=a.Bottom-pop.Height-18;
- hide.Stop();if(!pop.IsVisible)pop.Show();if(!busy&&(n==100||n<0))hide.Start();
+ hide.Stop();if(restoring)return;if(!pop.IsVisible)pop.Show();if(!busy&&(n==100||n<0))hide.Start();
  }
  void Post(string msg,int n,string snapshot){Dispatcher.BeginInvoke((Action)(()=>Paint(msg,n,snapshot)));}
  async void Job(string job){
@@ -246,9 +243,13 @@ partial class Watch:Window {
  if(File.Exists(Path.Combine(home,"legacy-proxy.enabled")))LegacyProxy();
 
  app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+ bool resumed=StopIdle();
  ui=new Watch();
- if(!autoStart)ui.OpenWindow();
- ui.Dispatcher.BeginInvoke((Action)(async ()=>{if(autoStart){ui.detail.Text="Ожидаю сеть перед проверкой…";await Task.Delay(7500);for(int i=0;i<20&&!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();i++)await Task.Delay(1500);if(ui.detail.Text!="Ожидаю сеть перед проверкой…")return;}ui.Job("check");}));
+ if(!autoStart&&!args.Contains("/traycheck"))ui.OpenWindow();
+ ui.Dispatcher.BeginInvoke((Action)(async ()=>{if(autoStart){ui.starting=true;ui.detail.Text="Ожидаю сеть перед проверкой…";await Task.Delay(7500);for(int i=0;i<20&&!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();i++)await Task.Delay(1500);ui.starting=false;if(ui.detail.Text!="Ожидаю сеть перед проверкой…")return;}
+ if(args.Contains("/trayscan"))ui.Job("scan");
+ else if(!autoStart&&!args.Contains("/traycheck")&&(resumed||args.Contains("/trayopen"))&&ui.RestoreLast())return;
+ else ui.Job("check");}));
  app.Run();ui.tray.Dispose();return 0;
  }
 }
