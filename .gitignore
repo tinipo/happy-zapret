@@ -1,0 +1,14 @@
+# Build artifacts
+*.exe
+*.pdb
+*.dll
+bin/
+obj/
+.vs/
+
+# Local runtime state
+*.log
+active.txt
+status.txt
+result.txt
+cancel
