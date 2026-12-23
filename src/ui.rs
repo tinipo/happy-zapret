@@ -4,6 +4,8 @@ use std::thread::JoinHandle;
 use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Settings,
+    Compact,
     Main,
     Setup,
     Updates,
@@ -17,6 +19,8 @@ use Page::*;
 impl Page {
     fn size(self) -> (i32, i32) {
         match self {
+            Settings => (640, 575),
+            Compact => (430, 322),
             Main => (720, 610),
             Setup => (660, 534),
             Updates => (580, 420),
@@ -27,7 +31,6 @@ impl Page {
     }
 }
 const SERVICES: [&str; 3] = ["YouTube", "Discord", "Cloudflare"];
-const GLASS: [&str; 3] = ["Фон · блюр", "Фон · стекло", "Фон · тёмный"];
 fn val(n: i32) -> String {
     if n < 0 {
         "—".into()
@@ -57,6 +60,9 @@ fn prog(c: &Canvas, x: i32, y: i32, width: i32, n: i32) {
     )
 }
 struct App {
+    look: Look,
+    appeared: Instant,
+    reveal: Instant,
     setup: bool,
     page: Page,
     profile: Profile,
@@ -91,7 +97,6 @@ struct App {
     release: Option<String>,
     lookup: Option<JoinHandle<Result<String>>>,
     version: String,
-    waiting: bool,
 }
 impl App {
     fn new(setup: bool) -> Self {
@@ -123,11 +128,31 @@ impl App {
                 );
                 usize::from(n == 0)
             });
+        let mut look = Look::load();
+        let art = if look.art == 2 && !setup {
+            gif_file(&home().join("custom.gif"))
+                .map(|x| x.1)
+                .unwrap_or_else(|_| {
+                    look.art = 0;
+                    Art::load()
+                })
+        } else {
+            Art::load()
+        };
         let mut a = Self {
+            look,
+            appeared: Instant::now(),
+            reveal: Instant::now(),
             setup,
-            page: if setup { Setup } else { Main },
+            page: if setup {
+                Setup
+            } else if look.compact {
+                Compact
+            } else {
+                Main
+            },
             profile,
-            art: Art::load(),
+            art,
             glass,
             visible: true,
             toast: false,
@@ -163,7 +188,6 @@ impl App {
             release: None,
             lookup: None,
             version,
-            waiting: false,
         };
         if !setup {
             let s = read(home().join("rust-result.txt"));
@@ -183,6 +207,7 @@ impl App {
         if let Some(row) = l.next().filter(|s| s.contains('|')) {
             self.alt = row.split('|').next().unwrap().into();
             self.data = parse(row);
+            self.reveal = Instant::now();
             self.when = l.next().unwrap_or_default().into()
         }
     }
@@ -213,29 +238,22 @@ impl App {
             c.button(page.size().0 - 65, 6, 40, 40, "╳", "close", 2)
         }
         match page {
+            Compact => self.compact_view(c),
+            Settings => self.appearance(c),
             Main => {
-                c.icon(25, 9, 34);
+                self.stars(c, 25, 9, 34);
                 c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
-                c.text(
-                    229,
-                    17,
-                    85,
-                    14,
-                    &format!("v{}", self.version),
-                    187,
-                    true,
-                    false,
-                    0,
-                );
+                c.text(229, 17, 85, 14, "TEST", 187, true, false, 0);
                 c.button(315, 9, 152, 34, "Выбрать папку…", "folders", 2);
-                c.button(476, 9, 119, 34, GLASS[self.glass], "glass", 2);
+                c.button(476, 9, 119, 34, "Настройки", "settings", 2);
                 c.button(608, 7, 40, 38, "─", "min", 2);
                 c.fill(26, 55, 668, 1, 80);
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
                 c.t(315, 77, 92, 14, &clock()[6..]);
                 c.button(263, 114, 133, 36, "Замеры  →", "details", 0);
                 c.text(23, 97, 372, 65, &self.alt, 255, true, true, 0);
-                c.label(28, 168, 385, 21, g);
+                c.label(28, 168, 230, 18, g);
+                self.meter(c, 263, 161, 133);
                 if !self.when.is_empty() {
                     c.text(
                         29,
@@ -280,7 +298,7 @@ impl App {
                     );
                     c.button(584, 160, 79, 38, "Позже", "later", 2);
                 } else {
-                    c.girl(&self.art, 453, 63, self.frame, false, 211);
+                    self.art_at(c, 453, 63, 211);
                 }
                 for x in [417, 682] {
                     for y in [66, 208] {
@@ -362,7 +380,17 @@ impl App {
                         } else {
                             (v * 44 / if i == 2 { 300 } else { 1200 }).clamp(2, 44)
                         };
+                        let h = if self.look.motion {
+                            (h as f32
+                                * (self.reveal.elapsed().as_secs_f32() * 3.2 - j as f32 * 0.04)
+                                    .clamp(0., 1.)) as i32
+                        } else {
+                            h
+                        };
                         c.fill(xx, 293, dx - 3, 44, 22);
+                        if j as usize >= s.len() {
+                            continue;
+                        }
                         c.fill(xx, 337 - h, dx - 3, h, if v < 0 { 63 } else { 238 });
                         c.target(xx, 293, dx, 44, &format!("bar{i}:{v}"))
                     }
@@ -391,7 +419,17 @@ impl App {
                     .map(|(i, x)| {
                         format!("{}  /  {} мс", SERVICES[i.parse::<usize>().unwrap()], x)
                     });
-                c.label(26, 455, 593, 15, info.as_deref().unwrap_or(&self.status));
+                c.label(
+                    26,
+                    455,
+                    593,
+                    15,
+                    if c.hot == "rating" {
+                        "Качество из 100 · выше лучше. Исходный балл — в замерах."
+                    } else {
+                        info.as_deref().unwrap_or(&self.status)
+                    },
+                );
                 c.text(625, 458, 68, 15, &pct, 255, true, false, 2);
                 prog(c, 26, 494, 668, n);
                 c.button(
@@ -446,12 +484,19 @@ impl App {
             }
             Toast => {
                 c.target(0, 0, 418, 210, "open");
-                c.icon(16, 7, 28);
+                self.stars(c, 16, 7, 28);
+                c.t(
+                    202,
+                    12,
+                    95,
+                    14,
+                    &format!("{} / 100", val(quality(&self.data))),
+                );
                 c.t(53, 11, 180, 15, NAME);
                 c.text(300, 12, 67, 14, &pct, 255, true, false, 2);
                 c.button(375, 4, 36, 34, "╳", "dismiss", 2);
                 c.label(17, 41, 278, 18, &format!("{}   /   {g}", self.alt));
-                c.girl(&self.art, 298, 39, self.frame, true, 106);
+                self.art_at(c, 298, 39, 106);
                 for (i, s) in self.data[..3].iter().enumerate() {
                     c.t(
                         18,
@@ -491,7 +536,7 @@ impl App {
             Setup => {
                 c.icon(24, 11, 32);
                 c.text(67, 15, 173, 17, NAME, 255, true, true, 0);
-                c.t(418, 17, 168, 14, &format!("SETUP   /   {VERSION}"));
+                c.t(418, 17, 168, 14, &format!("TEST  /  {VERSION}"));
                 c.fill(26, 55, 608, 1, 80);
                 let upgrade = exe().exists();
                 let verb = if !upgrade {
@@ -596,7 +641,13 @@ impl App {
             Updates => {
                 c.t(24, 16, 300, 16, "ОБНОВЛЕНИЯ");
                 c.fill(24, 55, 532, 1, 80);
-                c.t(24, 72, 475, 19, &format!("happy zapret   /   v{VERSION}"));
+                c.t(
+                    24,
+                    72,
+                    475,
+                    19,
+                    &format!("happy zapret   /   v{VERSION} TEST"),
+                );
                 c.label(24, 108, 532, 14, &self.status);
                 if busy {
                     prog(c, 24, 144, 532, n);
@@ -682,7 +733,7 @@ impl App {
                     "Cloudflare",
                     "Джиттер",
                     "Успех",
-                    "Балл",
+                    "Из 100",
                     "Выбор",
                 ]) {
                     c.text(x, 95, 98, 14, t, 207, true, false, 0)
@@ -736,7 +787,7 @@ impl App {
                     }
                     c.t(430, y + 6, 76, 15, &val(delta(&s[2], true)));
                     c.t(510, y + 6, 85, 15, &stability(s));
-                    c.t(604, y + 6, 66, 15, &val(score(s)));
+                    c.t(604, y + 6, 66, 15, &val(quality(s)));
                     let pick = format!("pick{i}");
                     c.button(
                         672,
@@ -755,7 +806,7 @@ impl App {
                     )
                 }
                 c.label(25, 65, 805, 14, &hint);
-                c.label(24,602,808,13,"Меньше балл — лучше.   !  Есть ошибки.   —  Нет данных или ALT исключён из автоподбора.");
+                c.label(24,602,808,13,"Больше баллов — лучше.   !  Есть ошибки.   —  Нет данных или ALT исключён из автоподбора.");
                 c.label(
                     24,
                     633,
@@ -771,6 +822,8 @@ impl App {
 
 include!("actions.rs");
 include!("views.rs");
+include!("appearance.rs");
+include!("menu.rs");
 fn tray() -> HWND {
     unsafe { FindWindowW(w("HappyZapret.Idle").as_ptr(), null()) }
 }
@@ -840,6 +893,8 @@ pub fn run(mode: &str) -> Result<()> {
                             h,
                             SIGNAL,
                             match mode {
+                                "/menu" => 6,
+                                "/resume" => 7,
                                 "/traycheck" => 2,
                                 "/trayscan" => 3,
                                 "/trayexit" => 4,
@@ -869,13 +924,14 @@ pub fn run(mode: &str) -> Result<()> {
             hidden(vault().join("happy-tray.exe")).spawn()?;
         }
         let mut app = App::new(setup);
-        app.visible = setup || !matches!(mode, "/startup" | "/traycheck");
+        app.visible = setup || !matches!(mode, "/startup" | "/traycheck" | "/menu" | "/resume");
         let mut page = app.page;
         let mut c = Canvas::new(page.size().0, page.size().1);
         let mut mini = Canvas::new(418, 210);
         c.place(h, false);
         mini.place(pop, true);
         let mut style = 99;
+        let mut shown = false;
         let animation_start = Instant::now();
         let mut was_open = false;
         let mut start = (!setup && mode == "/startup").then(Instant::now);
@@ -885,12 +941,14 @@ pub fn run(mode: &str) -> Result<()> {
             app.progress = 0;
         }
         if !setup && start.is_none() {
-            if mode == "/updated" {
+            if mode == "/menu" || mode == "/resume" {
+                PostMessageW(h, SIGNAL, if mode == "/menu" { 6 } else { 7 }, 0);
+            } else if mode == "/updated" {
                 app.status = format!("happy zapret обновлён до v{VERSION}");
                 app.progress = 100;
             } else if mode == "/trayscan" {
                 app.act(h, "scan")?;
-            } else if mode != "/trayopen" || app.when.is_empty() {
+            } else if mode == "/traycheck" {
                 app.launch("check")
             }
         }
@@ -899,6 +957,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut msg = MSG::default();
         let mut idle = 0;
         let mut net_waits = 0;
+        let mut resume_requested = false;
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let is_pop = msg.hwnd == pop;
             let canvas = if is_pop { &mut mini } else { &mut c };
@@ -911,19 +970,31 @@ pub fn run(mode: &str) -> Result<()> {
                             start = Some(Instant::now() + ms(500))
                         } else {
                             start = None;
-                            app.launch("check")
+                            if pause_state() == 0 {
+                                app.launch("check")
+                            } else {
+                                app.toast = false;
+                            }
                         }
                     }
                     app.poll();
+                    if resume_requested && app.work.is_none() {
+                        resume_requested = false;
+                        app.launch("resume");
+                    }
                     // Re-align with the animation timeline instead of accumulating timer drift.
-                    let delay = 100 - animation_start.elapsed().as_millis() % 100;
+                    let delay = if app.toast
+                        && app.look.motion
+                        && (app.appeared.elapsed() < ms(250)
+                            || app.until.is_some_and(|e| {
+                                e.saturating_duration_since(Instant::now()) < ms(300)
+                            })) {
+                        32
+                    } else {
+                        100 - animation_start.elapsed().as_millis() % 100
+                    };
                     SetTimer(h, 1, delay.max(10) as u32, None);
-                    if !app.visible
-                        && !app.toast
-                        && !app.waiting
-                        && app.work.is_none()
-                        && start.is_none()
-                    {
+                    if !app.visible && !app.toast && app.work.is_none() && start.is_none() {
                         idle += 1;
                         if idle >= 20 {
                             break;
@@ -973,20 +1044,27 @@ pub fn run(mode: &str) -> Result<()> {
                     id = "paste".into()
                 }
                 SIGNAL => {
-                    id = match msg.wParam {
-                        2 => "check",
-                        3 => "scan",
-                        4 => "exit",
-                        5 => {
-                            if is_pop {
-                                "dismiss"
-                            } else {
-                                "close"
+                    if msg.wParam == 6 {
+                        id = app.menu(h)?;
+                    } else if msg.wParam == 7 && app.work.is_some() {
+                        resume_requested = true;
+                    } else {
+                        id = match msg.wParam {
+                            7 => "resume",
+                            2 => "check",
+                            3 => "scan",
+                            4 => "exit",
+                            5 => {
+                                if is_pop {
+                                    "dismiss"
+                                } else {
+                                    "close"
+                                }
                             }
+                            _ => "open",
                         }
-                        _ => "open",
+                        .into()
                     }
-                    .into()
                 }
                 _ => {
                     TranslateMessage(&msg);
@@ -995,7 +1073,12 @@ pub fn run(mode: &str) -> Result<()> {
                 }
             }
             if !id.is_empty() {
-                if matches!(id.as_str(), "check" | "scan" | "compare") {
+                if matches!(
+                    id.as_str(),
+                    "check" | "scan" | "compare" | "quick" | "restart" | "resume" | "proxyrestart"
+                ) || id.starts_with("pause")
+                    || id.starts_with("ALT")
+                {
                     start = None
                 }
                 match app.act(h, &id) {
@@ -1008,25 +1091,30 @@ pub fn run(mode: &str) -> Result<()> {
                 }
             }
             let main_open = !app.setup && app.visible && IsIconic(h) == 0;
-            if main_open && !was_open && app.lookup.is_none() {
+            if main_open && !was_open && matches!(app.page, Main | Compact) && app.lookup.is_none()
+            {
                 app.lookup = Some(thread::spawn(latest_app_tag));
             }
             was_open = main_open;
-            app.frame = app.art.frame(animation_start.elapsed());
+            app.frame = if app.look.motion {
+                app.art.frame(animation_start.elapsed())
+            } else {
+                0
+            };
             if page != app.page {
                 page = app.page;
                 c = Canvas::new(page.size().0, page.size().1);
                 c.place(h, false)
             }
-            if style != app.glass {
-                style = app.glass;
-                glass(h, style);
-                glass(pop, style)
+            if style != app.glass * 3 + app.look.blur {
+                style = app.glass * 3 + app.look.blur;
+                glass(h, app.glass, app.look.blur);
+                glass(pop, app.glass, app.look.blur)
             }
             if app.visible {
                 if IsIconic(h) == 0 {
                     app.render(&mut c, page);
-                    c.show(h, style)
+                    c.show(h, app.alpha(), 255)
                 }
                 if IsWindowVisible(h) == 0 {
                     ShowWindow(h, SW_SHOW);
@@ -1037,11 +1125,25 @@ pub fn run(mode: &str) -> Result<()> {
             }
             if app.toast {
                 app.render(&mut mini, Toast);
-                mini.show(pop, style);
+                if !shown {
+                    app.appeared = Instant::now();
+                    shown = true;
+                }
+                let fade = if app.look.motion {
+                    let a = app.appeared.elapsed().as_millis().min(220);
+                    let b = app.until.map_or(220, |e| {
+                        e.saturating_duration_since(Instant::now()).as_millis()
+                    });
+                    (a.min(b) * 255 / 220) as u8
+                } else {
+                    255
+                };
+                mini.show(pop, app.alpha(), fade);
                 if IsWindowVisible(pop) == 0 {
                     ShowWindow(pop, SW_SHOWNOACTIVATE);
                 }
             } else if IsWindowVisible(pop) != 0 {
+                shown = false;
                 ShowWindow(pop, SW_HIDE);
             }
         }
@@ -1088,11 +1190,14 @@ fn previews() {
     }
     a.when = clock();
     a.frame = 1;
+    a.reveal = Instant::now() - ms(800);
     a.progress = 100;
     a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 16".into();
     a.tg_version = "v1.12.0 / актуально".into();
     for (page, name) in [
         (Main, "preview"),
+        (Settings, "settings"),
+        (Compact, "compact"),
         (Setup, "installer"),
         (Toast, "notification"),
         (Updates, "update"),

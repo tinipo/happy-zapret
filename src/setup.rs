@@ -389,7 +389,11 @@ pub fn dispatch(job: &str) -> Result<()> {
     let before = fs::metadata(&p).and_then(|x| x.modified()).ok();
     atomic(home().join("mode.txt"), job)?;
     let mut scheduled = None;
-    let child = if matches!(job, "check" | "scan" | "compare") || job.starts_with("ALT") {
+    let child = if matches!(
+        job,
+        "check" | "scan" | "compare" | "quick" | "pause" | "resume" | "restart"
+    ) || job.starts_with("ALT")
+    {
         let name = task(if job == "check" { "check" } else { "scan" }, &sid()?);
         ensure!(
             hidden(sys("schtasks.exe"))

@@ -41,7 +41,8 @@ impl App {
             572,
             15,
             &format!(
-                "Успех {}    /    Балл {}    /    Серий {}",
+                "{} / 100   ·   Успех {}   ·   Исх. балл {}   ·   Серий {}",
+                val(quality(s)),
                 stability(s),
                 val(score(s)),
                 s[0].len()

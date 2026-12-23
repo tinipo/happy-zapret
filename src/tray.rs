@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 #![windows_subsystem = "windows"]
-// x64 only. Keep the resident loop free of timers, network activity and the CLR.
+// No polling. Only a user-requested timed pause arms a one-shot timer.
 type H = isize;
 type Ptr = *const u16;
 #[repr(C)]
@@ -63,13 +63,8 @@ unsafe extern "system" {
     fn DefWindowProcW(h: H, msg: u32, w: usize, l: H) -> H;
     fn DispatchMessageW(m: *const u64) -> H;
     fn GetMessageW(m: *mut u64, h: H, min: u32, max: u32) -> i32;
-    fn SetForegroundWindow(h: H) -> i32;
-    fn GetCursorPos(p: *mut i32) -> i32;
-    fn CreatePopupMenu() -> H;
-    fn AppendMenuW(m: H, f: u32, id: usize, t: Ptr) -> i32;
-    fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, r: i32, h: H, p: H) -> i32;
-    fn DestroyMenu(m: H) -> i32;
-    fn PostMessageW(h: H, msg: u32, w: usize, l: H) -> i32;
+    fn SetTimer(h: H, id: usize, ms: u32, callback: H) -> usize;
+    fn KillTimer(h: H, id: usize) -> i32;
 }
 #[link(name = "shell32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -83,6 +78,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 static mut DATA: Icon = unsafe { core::mem::zeroed() };
 static mut EXE: [u16; 512] = [0; 512];
+static mut PAUSED: usize = 0;
 static mut RESTART: u32 = 0;
 fn wide<const N: usize>(s: &str) -> [u16; N] {
     let mut out = [0; N];
@@ -103,35 +99,26 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         Shell_NotifyIconW(0, &raw const DATA);
         return 0;
     }
-    if msg != 0x8001 {
-        return DefWindowProcW(h, msg, w, l);
+    if msg == 0x8003 {
+        return PAUSED as H;
     }
-    let choice = match l {
-        0x203 => 1,
-        0x205 => {
-            let mut p = [0; 2];
-            GetCursorPos(p.as_mut_ptr());
-            let m = CreatePopupMenu();
-            for (i, t) in ["Открыть", "Проверить", "Подобрать ALT", "Выход"]
-                .iter()
-                .enumerate()
-            {
-                AppendMenuW(m, 0, i + 1, wide::<32>(t).as_ptr());
-            }
-            SetForegroundWindow(h);
-            let id = TrackPopupMenu(m, 0x102, p[0], p[1], 0, h, 0);
-            DestroyMenu(m);
-            PostMessageW(h, 0, 0, 0);
-            id
+    if msg == 0x8002 && matches!(w, 0 | 5 | 15 | 30 | 99) {
+        KillTimer(h, 42);
+        PAUSED = w;
+        if matches!(w, 5 | 15 | 30) && SetTimer(h, 42, w as u32 * 60000, 0) == 0 {
+            PAUSED = 99;
+            return 0;
         }
-        _ => 0,
-    };
-    let arg = match choice {
-        1 => "/trayopen",
-        2 => "/traycheck",
-        3 => "/trayscan",
-        4 => "/trayexit",
-        _ => return 0,
+        return 1;
+    }
+    let arg = match (msg, l) {
+        (0x8001, 0x203) => "/trayopen",
+        (0x8001, 0x205) => "/menu",
+        (0x113, _) if w == 42 && matches!(PAUSED, 5 | 15 | 30) => {
+            KillTimer(h, 42);
+            "/resume"
+        }
+        _ => return DefWindowProcW(h, msg, w, l),
     };
     ShellExecuteW(
         h,

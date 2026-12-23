@@ -1,0 +1,149 @@
+fn pause_state() -> usize {
+    let t = tray();
+    if t.is_null() {
+        return 0;
+    }
+    unsafe { SendMessageW(t, WM_APP + 3, 0, 0) as usize }
+}
+fn set_pause(minutes: usize) -> Result<()> {
+    let t = tray();
+    ensure!(
+        !t.is_null() && unsafe { SendMessageW(t, WM_APP + 2, minutes, 0) } == 1,
+        "Таймер недоступен. Возобновите zapret через трей."
+    );
+    Ok(())
+}
+impl App {
+    unsafe fn menu(&mut self, h: HWND) -> Result<String> {
+        let paused = pause_state();
+        let busy = self.work.is_some();
+        let can_run = !busy && paused == 0;
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        let root = CreatePopupMenu();
+        ensure!(!root.is_null(), "Меню недоступно");
+        let alts = profiles(&self.profile.root);
+        let item = |menu: HMENU, cmd: usize, title: &str, enabled: bool| {
+            AppendMenuW(
+                menu,
+                if enabled { MF_STRING } else { MF_GRAYED },
+                cmd,
+                w(title).as_ptr(),
+            );
+        };
+        let sep = || {
+            AppendMenuW(root, MF_SEPARATOR, 0, null());
+        };
+        let running = active(&self.profile.root).ok().flatten().is_some();
+        let proxy = processes(TG).iter().any(|(_, p)| same(p, &tgpath()));
+        let _ = self.profile.detect();
+        if !busy && short(&self.profile.alt) != self.alt {
+            self.alt = short(&self.profile.alt).into();
+            self.data = Series::default();
+            self.when.clear();
+        }
+        let alt = short(&self.profile.alt);
+        let state = if paused != 0 {
+            "пауза"
+        } else if running {
+            "работает"
+        } else {
+            "не запущен"
+        };
+        item(
+            root,
+            0,
+            &format!("happy zapret   ·   TEST   /   {alt}   ·   {state}"),
+            false,
+        );
+        item(
+            root,
+            0,
+            if proxy {
+                "TGWSProxy   ·   запущен"
+            } else {
+                "TGWSProxy   ·   не запущен"
+            },
+            false,
+        );
+        sep();
+        item(root, 1, "Открыть", true);
+        item(root, 2, "Проверить соединение", can_run);
+        item(root, 3, "Быстрый подбор · до 3 ALT", can_run);
+        item(root, 4, "Подобрать из всех ALT…", can_run);
+        let list = CreatePopupMenu();
+        for (i, p) in alts.iter().enumerate() {
+            let name = short(p);
+            AppendMenuW(
+                list,
+                if name == alt { MF_CHECKED } else { MF_STRING },
+                100 + i,
+                w(name).as_ptr(),
+            );
+        }
+        AppendMenuW(
+            root,
+            MF_POPUP
+                | if can_run && !alts.is_empty() {
+                    0
+                } else {
+                    MF_GRAYED
+                },
+            list as usize,
+            w("Выбрать ALT").as_ptr(),
+        );
+        sep();
+        item(root, 5, "Перезапустить zapret", can_run);
+        item(root, 6, "Перезапустить TGWSProxy", !busy);
+        if paused != 0 {
+            item(root, 7, "Возобновить zapret", !busy)
+        } else {
+            let durations = CreatePopupMenu();
+            for (i, name) in ["5 минут", "15 минут", "30 минут", "До перезагрузки"]
+                .iter()
+                .enumerate()
+            {
+                item(durations, 10 + i, name, true);
+            }
+            AppendMenuW(
+                root,
+                MF_POPUP | if can_run && running { 0 } else { MF_GRAYED },
+                durations as usize,
+                w("Приостановить zapret").as_ptr(),
+            );
+        }
+        sep();
+        item(root, 8, "Настройки", true);
+        item(root, 9, "Выход", !busy);
+        SetForegroundWindow(h);
+        let id = TrackPopupMenu(
+            root,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            0,
+            h,
+            null(),
+        ) as usize;
+        DestroyMenu(root);
+        PostMessageW(h, WM_NULL, 0, 0);
+        Ok(match id {
+            1 => "open",
+            2 => "check",
+            3 => "quick",
+            4 => "scan",
+            5 => "restart",
+            6 => "proxyrestart",
+            7 => "resume",
+            8 => "settings",
+            9 => "exit",
+            10 => "pause5",
+            11 => "pause15",
+            12 => "pause30",
+            13 => "pause99",
+            i if i >= 100 && i - 100 < alts.len() => return Ok(short(&alts[i - 100]).to_owned()),
+            _ => "",
+        }
+        .into())
+    }
+}

@@ -21,11 +21,15 @@ fn open(url: impl AsRef<std::ffi::OsStr>) {
         );
     }
 }
-fn filepicker(h: HWND) -> Option<P> {
+fn filepicker(h: HWND, gif: bool) -> Option<P> {
     unsafe {
         let mut b = [0u16; 4096];
         let mut d = OPENFILENAMEW::default();
-        let filter = w("Установщик\0*.exe\0");
+        let filter = if gif {
+            w("GIF\0*.gif\0")
+        } else {
+            w("Установщик\0*.exe\0")
+        };
         d.lStructSize = size_of_val(&d) as _;
         d.hwndOwner = h;
         d.lpstrFilter = filter.as_ptr();
@@ -78,6 +82,17 @@ impl App {
         if self.work.is_some() {
             return;
         }
+        if pause_state() != 0
+            && !matches!(
+                job,
+                "resume" | "self" | "proxyrestart" | "clean" | "install"
+            )
+        {
+            self.status = "Пауза · возобновите zapret в трее".into();
+            self.toast = true;
+            self.until = Some(Instant::now() + ms(2000));
+            return;
+        }
         if job.starts_with("import:") && active(&self.profile.root).is_err() {
             alert("Закройте другой экземпляр zapret перед импортом.");
             return;
@@ -86,16 +101,16 @@ impl App {
             && job != "self"
             && job != "latest"
             && job != "clean"
+            && job != "proxyrestart"
             && active(&self.profile.root).is_err()
         {
-            self.waiting = true;
-            self.status = "Ожидаю завершения внешнего zapret".into();
+            self.status = "Работает другая копия zapret".into();
             self.toast = true;
             self.until = Some(Instant::now() + ms(2000));
             return;
         }
         self.job = job.into();
-        self.waiting = false;
+
         self.progress = 1;
         self.status = "Подготовка…".into();
         self.until = None;
@@ -115,6 +130,22 @@ impl App {
         self.work = Some(thread::spawn(move || match job.as_str() {
             "install" => wizard(&src, auto, tg),
             "self" => update_app(&expected.context("Проверьте версию")?),
+            "proxyrestart" => restart_proxy(),
+            "restart" | "resume" => {
+                dispatch(&job)?;
+                if active(&root)?.is_some() {
+                    set_pause(0)?;
+                }
+                Ok(())
+            }
+            j if j.starts_with("pause") => {
+                let minutes = j[5..].parse()?;
+                dispatch("pause")?;
+                if active(&root)?.is_none() {
+                    set_pause(minutes)?;
+                }
+                Ok(())
+            }
             "clean" => dispatch("clean"),
             _ => {
                 let proxy = thread::spawn(test_proxy);
@@ -206,6 +237,9 @@ impl App {
                             self.version = version(&self.profile.root);
                             self.alt = short(&self.profile.alt).into()
                         }
+                        if self.job == "proxyrestart" {
+                            self.tg_status = read(home().join("telegram-status.txt"));
+                        }
                         if self.job == "install" {
                             self.installed = true;
                             self.choice = self.profile.root.display().to_string()
@@ -222,18 +256,6 @@ impl App {
         if self.until.is_some_and(|x| Instant::now() >= x) {
             self.toast = false;
             self.until = None
-        }
-        if self.waiting && self.tick % 35 == 0 && active(&self.profile.root).is_ok() {
-            self.launch("check")
-        }
-        if !self.setup && !self.waiting && self.tick % 120 == 0 && self.work.is_none() {
-            let old = self.profile.alt.clone();
-            let _ = self.profile.detect();
-            if old != self.profile.alt {
-                self.alt = short(&self.profile.alt).into();
-                self.data = Series::default();
-                self.when.clear()
-            }
         }
     }
     fn choose(&mut self, mut p: P) -> Result<()> {
@@ -272,6 +294,7 @@ impl App {
                     | "cancel"
                     | "min"
                     | "glass"
+                    | "settings"
                     | "close"
                     | "root"
                     | "log"
@@ -281,7 +304,21 @@ impl App {
             return Ok(false);
         }
         match id {
+            "quick" => {
+                if ask("Проверить текущий ALT и до двух кандидатов? Связь может прерваться.")
+                {
+                    self.launch(id)
+                }
+            }
+            "pause5" | "pause15" | "pause30" | "pause99" | "restart" | "resume"
+            | "proxyrestart" => self.launch(id),
+            x if x.starts_with("ALT") => self.launch(x),
             "exit" => {
+                if matches!(pause_state(), 5 | 15 | 30)
+                    && !ask("Выход отменит таймер возобновления zapret. Выйти?")
+                {
+                    return Ok(false);
+                }
                 if self.work.is_none() {
                     stop_tray();
                     return Ok(true);
@@ -291,12 +328,12 @@ impl App {
             "close" if self.job == "self" => {}
             "close" => match self.page {
                 Setup => return Ok(self.work.is_none()),
-                Main => self.visible = false,
+                Main | Compact => self.visible = false,
                 Details if self.selected.is_some() => {
                     self.selected = None;
                     self.page = Table
                 }
-                _ => self.page = if self.setup { Setup } else { Main },
+                _ => self.page = if self.setup { Setup } else { self.home_page() },
             },
             "min" => unsafe {
                 ShowWindow(h, SW_MINIMIZE);
@@ -311,6 +348,9 @@ impl App {
             }
             "dismiss" => self.toast = false,
             "later" => self.release = None,
+            "settings" | "sample" | "bg0" | "bg1" | "bg2" | "defaults" | "opacity+"
+            | "opacity-" | "blur" | "motion" | "compact" | "expand" | "art0" | "art1" | "art2"
+            | "art3" | "gif" => self.style_action(h, id)?,
             "glass" => {
                 self.glass = (self.glass + 1) % 3;
                 atomic(home().join("glass.txt"), self.glass.to_string())?
@@ -397,7 +437,7 @@ impl App {
                 self.hash = hash
             }
             "local" => {
-                if let Some(p) = filepicker(h) {
+                if let Some(p) = filepicker(h, false) {
                     launch_update(&p, &self.hash)?
                 }
             }
@@ -406,7 +446,6 @@ impl App {
                 self.launch(id)
             }
             "scan" | "compare" => {
-                self.visible = true;
                 if ask(if id == "scan" {
                     "Проверить все ALT и сравнить тройку лучших по 10 сериям? Связь может прерываться."
                 } else {

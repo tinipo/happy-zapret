@@ -248,6 +248,20 @@ fn connections(ids: &[u32], port: u16, ip: Ipv4Addr) -> Option<usize> {
         ok.then_some(count)
     }
 }
+pub fn restart_proxy() -> Result<()> {
+    let path = tgpath();
+    verify(&fs::read(&path)?, TG_HASH)?;
+    for (pid, p) in processes(TG) {
+        if same(&path, &p) && processes(TG).iter().any(|e| e.0 == pid) {
+            terminate(pid, &path)?;
+        }
+    }
+    thread::sleep(ms(250));
+    let local = telegram()?;
+    atomic(home().join("telegram-status.txt"), &local)?;
+    report(100, &local, "");
+    Ok(())
+}
 pub fn telegram() -> Result<String> {
     let path = tgpath();
     ensure!(path.exists(), "TGWSProxy не установлен");

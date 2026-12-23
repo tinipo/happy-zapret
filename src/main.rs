@@ -387,6 +387,26 @@ impl Profile {
         report(3, "Ошибка · начинаю подбор ALT", "");
         self.scan("scan")
     }
+    fn control(&mut self, mode: &str) -> Result<()> {
+        let alt = self.alt.clone();
+        if mode != "resume" {
+            self.stop()?;
+        }
+        if mode != "pause" && active(&self.root)?.is_none() {
+            self.start(&alt)?;
+        }
+        self.save()?;
+        report(
+            100,
+            if mode == "pause" {
+                "zapret приостановлен"
+            } else {
+                "zapret запущен"
+            },
+            "",
+        );
+        Ok(())
+    }
     fn scan(&mut self, mode: &str) -> Result<()> {
         let old = self.alt.clone();
         let result = self.try_scan(mode, &old);
@@ -398,7 +418,10 @@ impl Profile {
         result
     }
     fn try_scan(&mut self, mode: &str, old: &str) -> Result<()> {
-        let list = profiles(&self.root);
+        let mut list = profiles(&self.root);
+        if mode == "quick" {
+            list = shortlist(&list, old, &read(vault().join("comparison.txt")));
+        }
         if let Some(a) = list.iter().find(|x| short(x) == mode) {
             self.stop()?;
             self.start(a)?;
@@ -436,6 +459,19 @@ impl Profile {
         }
         cancelled()?;
         candidates.sort_by_key(|x| x.0);
+        if mode == "quick" {
+            for (_, a, index) in candidates {
+                cancelled()?;
+                if self.alt != *a || active(&self.root)?.is_none() {
+                    self.stop()?;
+                    if self.start(a).is_err() {
+                        continue;
+                    }
+                }
+                return self.complete(&parse(&rows[index]), "Быстрый подбор завершён");
+            }
+            bail!("Нет рабочего ALT в коротком списке");
+        }
         let mut finalists = Vec::new();
         // Keep both stages. A short sample and ten confirmation samples have different scores.
         for (_, a, index) in candidates {
@@ -543,7 +579,13 @@ fn run() -> Result<()> {
         report(1, "Проверяю профиль…", "");
         return match arg {
             "check" => p.check(),
-            "scan" => p.scan(&read(home().join("mode.txt"))),
+            "scan" => {
+                let mode = read(home().join("mode.txt"));
+                match mode.as_str() {
+                    "pause" | "restart" | "resume" => p.control(&mode),
+                    _ => p.scan(&mode),
+                }
+            }
             "clean" => cleanup(&p),
             "update" => update(&mut p),
             "import" => import(&mut p, args.get(3).context("Укажите папку")?),
@@ -565,4 +607,38 @@ extern "system" {
 }
 fn network_available() -> bool {
     unsafe { InternetGetConnectedState(&mut 0, 0) != 0 }
+}
+
+fn shortlist(profiles: &[String], old: &str, table: &str) -> Vec<String> {
+    let mut ranked = table
+        .lines()
+        .filter_map(|line| {
+            let s = parse(line);
+            let cost = score(&s);
+            let name = line.split('|').next()?;
+            let p = profiles.iter().find(|a| short(a) == name)?;
+            (cost >= 0).then_some((s[0].len() != 10, cost, p))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort();
+    let mut out = vec![old.to_owned()];
+    for p in ranked.iter().map(|t| t.2).chain(profiles.iter()) {
+        if !out.contains(p) {
+            out.push(p.clone())
+        }
+        if out.len() == 3 {
+            break;
+        }
+    }
+    out
+}
+#[test]
+fn quick_candidates() {
+    let list = ["ALT", "ALT2", "ALT3", "ALT4"].map(|a| format!("general ({a})"));
+    let q = shortlist(
+        &list,
+        &list[1],
+        "ALT4|1|10|20|30\nALT|1|-1|20|20\nALT3|1|80|80|80",
+    );
+    assert_eq!(q, [list[1].clone(), list[3].clone(), list[2].clone()]);
 }

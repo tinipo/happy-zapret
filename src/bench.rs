@@ -401,3 +401,30 @@ fn ranking() {
     s[1][1] = -1;
     assert_eq!(score(&s), -1);
 }
+
+/// Map the existing cost monotonically to points, keeping selection and tie-breaking unchanged.
+pub fn quality(s: &Series) -> i32 {
+    let cost = score(s);
+    if s[0].is_empty() {
+        -1
+    } else if cost < 0 {
+        0
+    } else {
+        (500000.0 / (5000.0 + cost as f64)).round() as i32
+    }
+}
+#[test]
+fn rating_scale() {
+    let mut a = Series::default();
+    assert_eq!(quality(&a), -1);
+    for v in &mut a[..3] {
+        *v = vec![0; 3];
+    }
+    assert_eq!(quality(&a), 100);
+    a[1] = vec![500; 3];
+    let good = quality(&a);
+    a[2] = vec![500; 3];
+    assert!(quality(&a) < good);
+    a[0][0] = -1;
+    assert_eq!(quality(&a), 0);
+}

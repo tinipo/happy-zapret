@@ -331,10 +331,10 @@ impl Canvas {
             );
         }
     }
-    pub fn show(&self, h: HWND, mode: usize) {
+    pub fn show(&self, h: HWND, alpha: u32, fade: u8) {
         unsafe {
             GdiFlush();
-            let alpha = [104, 132, 224][mode];
+
             let bits =
                 std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize);
             for (i, p) in bits.iter_mut().enumerate() {
@@ -353,7 +353,7 @@ impl Canvas {
             let blend = BLENDFUNCTION {
                 BlendOp: 0,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: fade,
                 AlphaFormat: 1,
             };
             let size = SIZE {
@@ -392,7 +392,7 @@ struct Attr {
     p: *mut i32,
     size: usize,
 }
-pub fn glass(h: HWND, mode: usize) {
+pub fn glass(h: HWND, mode: usize, blur: usize) {
     unsafe {
         use windows_sys::Win32::System::LibraryLoader::*;
         if let Some(f) = GetProcAddress(
@@ -400,8 +400,14 @@ pub fn glass(h: HWND, mode: usize) {
             c"SetWindowCompositionAttribute".as_ptr().cast(),
         ) {
             let set: unsafe extern "system" fn(HWND, *mut Attr) -> i32 = std::mem::transmute(f);
-            let mut a = [if mode == 0 { 3 } else { 0 }, 0, 0, 0];
-            set(
+            let mut a: [i32; 4] = if mode != 0 || blur == 0 {
+                [0; 4]
+            } else if blur == 1 {
+                [3, 0, 0, 0]
+            } else {
+                [4, 0, 0x50000000, 0]
+            };
+            let ok = set(
                 h,
                 &mut Attr {
                     key: 19,
@@ -409,6 +415,17 @@ pub fn glass(h: HWND, mode: usize) {
                     size: 16,
                 },
             );
+            if ok == 0 && a[0] == 4 {
+                a[0] = 3;
+                set(
+                    h,
+                    &mut Attr {
+                        key: 19,
+                        p: a.as_mut_ptr(),
+                        size: 16,
+                    },
+                );
+            }
         }
     }
 }
@@ -434,3 +451,5 @@ impl Canvas {
         }
     }
 }
+
+include!("custom.rs");
