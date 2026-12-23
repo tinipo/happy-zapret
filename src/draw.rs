@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use windows_sys::Win32::Graphics::Gdi::*;
 pub struct Art {
     frames: Vec<Vec<u8>>,
+    ends: Vec<u128>,
 }
 impl Art {
     pub fn load() -> Self {
@@ -14,7 +15,15 @@ impl Art {
         let (w, h) = (reader.width() as usize, reader.height() as usize);
         let mut src = vec![0u8; w * h];
         let mut frames = vec![];
+        let mut ends = vec![];
+        let mut total = 0u128;
         while let Some(f) = reader.read_next_frame().unwrap() {
+            total += if f.delay == 0 {
+                100
+            } else {
+                u128::from(f.delay) * 10
+            };
+            ends.push(total);
             for (i, c) in f.buffer.chunks_exact(4).enumerate() {
                 let x = f.left as usize + i % f.width as usize;
                 let y = f.top as usize + i / f.width as usize;
@@ -65,7 +74,12 @@ impl Art {
                 src.fill(0)
             }
         }
-        Self { frames }
+        Self { frames, ends }
+    }
+    // Frame selection must not depend on paint events or Windows timer frequency.
+    pub fn frame(&self, elapsed: Duration) -> usize {
+        let t = elapsed.as_millis() % self.ends.last().unwrap();
+        self.ends.partition_point(|end| *end <= t)
     }
 }
 pub struct Canvas {
@@ -278,11 +292,11 @@ impl Canvas {
             );
         }
     }
-    pub fn girl(&self, art: &Art, x: i32, y: i32, tick: usize, small: bool, width: i32) {
+    pub fn girl(&self, art: &Art, x: i32, y: i32, frame: usize, small: bool, width: i32) {
         unsafe {
             GdiFlush();
             let (a, b) = if small { (106, 88) } else { (211, 176) };
-            let f = &art.frames[(2 * tick + small as usize) % art.frames.len()];
+            let f = &art.frames[2 * frame + small as usize];
             let (ww, hh) = (self.z(width), self.z(width * b / a));
             for j in 0..hh {
                 for i in 0..ww {

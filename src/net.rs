@@ -343,71 +343,112 @@ pub fn launch_update(p: &Path, hash: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn check_app() -> Result<String> {
-    let gh = r"GitHub CLI\gh.exe";
-    if let Ok(json) = tool(
-        gh,
-        &[
-            "api",
-            "--hostname",
-            "github.com",
-            "repos/tinipo/happy-zapret/releases/latest",
-        ],
-    ) {
-        let r: Value = serde_json::from_str(&json)?;
-        let tag = r["tag_name"].as_str().context("Нет версии")?;
-        let v = tag.strip_prefix('v').context("Нет тега")?;
-        if newer(v, VERSION) {
-            let file = "happy-zapret-setup.exe";
-            let hash = r["assets"]
-                .as_array()
-                .and_then(|a| a.iter().find(|x| x["name"] == file))
-                .and_then(|x| x["digest"].as_str())
-                .and_then(|x| x.strip_prefix("sha256:"))
-                .context("Нет SHA-256")?;
-            if ask(&format!("Скачать {tag} с GitHub?")) {
-                let d = env::temp_dir().join(format!("happy-{}", stamp()));
-                fs::create_dir(&d)?;
-                tool(
-                    gh,
-                    &[
-                        "release",
-                        "download",
-                        tag,
-                        "--repo",
-                        "github.com/tinipo/happy-zapret",
-                        "--pattern",
-                        file,
-                        "--dir",
-                        d.to_str().context("Путь")?,
-                    ],
-                )?;
-                launch_update(&d.join(file), hash)?;
-            }
-            return Ok(format!("Доступна {tag}"));
-        }
-    } else {
-        let tags = tool(
-            r"Git\cmd\git.exe",
+fn stable_tag(tag: &str) -> bool {
+    tag.strip_prefix('v')
+        .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit() || c == b'.') && ver(v).is_some())
+}
+pub fn available(tag: &str) -> Option<String> {
+    (stable_tag(tag) && newer(&tag[1..], VERSION)).then(|| tag.to_string())
+}
+const GH: &str = r"GitHub CLI\gh.exe";
+fn app_release() -> Result<(String, Option<Value>, bool)> {
+    // Public releases do not require a Git client, token, or login.
+    let public = get(
+        "https://api.github.com/repos/tinipo/happy-zapret/releases/latest",
+        4500,
+    )
+    .and_then(|r| Ok(r.json::<Value>()?));
+    let (r, public) = match public {
+        Ok(r) => (r, true),
+        Err(_) => match tool(
+            GH,
             &[
-                "ls-remote",
-                "--tags",
-                "--refs",
-                "https://github.com/tinipo/happy-zapret.git",
+                "api",
+                "--hostname",
+                "github.com",
+                "repos/tinipo/happy-zapret/releases/latest",
             ],
-        )
-        .context("Нужен Git или GitHub CLI с доступом")?;
-        let v = tags
-            .lines()
-            .filter_map(|s| s.split_once("refs/tags/v").map(|x| x.1))
-            .filter(|x| ver(x).is_some())
-            .max_by_key(|s| ver(s))
-            .context("Нет версий")?;
-        if newer(v, VERSION) {
-            return Ok(format!("Доступна v{v} · откройте релизы GitHub"));
-        }
+        ) {
+            Ok(json) => (serde_json::from_str(&json)?, false),
+            Err(_) => {
+                let tags = tool(
+                    r"Git\cmd\git.exe",
+                    &[
+                        "ls-remote",
+                        "--tags",
+                        "--refs",
+                        "https://github.com/tinipo/happy-zapret.git",
+                    ],
+                )
+                .context("Нет связи или доступа к приватному репозиторию")?;
+                let tag = tags
+                    .lines()
+                    .filter_map(|s| s.split_once("refs/tags/").map(|x| x.1))
+                    .filter(|t| stable_tag(t))
+                    .max_by_key(|s| ver(&s[1..]))
+                    .context("Нет версий")?;
+                return Ok((tag.into(), None, false));
+            }
+        },
+    };
+    let tag = r["tag_name"].as_str().context("Нет версии")?;
+    ensure!(
+        stable_tag(tag) && r["draft"] != true && r["prerelease"] != true,
+        "Нет стабильной версии"
+    );
+    Ok((tag.into(), Some(r), public))
+}
+pub fn latest_app_tag() -> Result<String> {
+    Ok(app_release()?.0)
+}
+pub fn check_app() -> Result<String> {
+    let (tag, r, public) = app_release()?;
+    if available(&tag).is_none() {
+        return Ok("Установлена актуальная версия".into());
     }
-    Ok("Установлена актуальная версия".into())
+    let Some(r) = r else {
+        return Ok(format!("Доступна {tag} · откройте релизы GitHub"));
+    };
+    let file = "happy-zapret-setup.exe";
+    let hash = r["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["name"] == file))
+        .and_then(|x| x["digest"].as_str())
+        .and_then(|x| x.strip_prefix("sha256:"))
+        .context("Нет SHA-256")?;
+    if ask(&format!("Скачать {tag} с GitHub?")) {
+        let d = env::temp_dir().join(format!("happy-{}", stamp()));
+        fs::create_dir(&d)?;
+        if public {
+            let url =
+                format!("https://github.com/tinipo/happy-zapret/releases/download/{tag}/{file}");
+            atomic(d.join(file), fetch(&url, hash)?)?;
+        } else {
+            tool(
+                GH,
+                &[
+                    "release",
+                    "download",
+                    &tag,
+                    "--repo",
+                    "github.com/tinipo/happy-zapret",
+                    "--pattern",
+                    file,
+                    "--dir",
+                    d.to_str().context("Путь")?,
+                ],
+            )?;
+        }
+        launch_update(&d.join(file), hash)?;
+    }
+    Ok(format!("Доступна {tag}"))
+}
+#[test]
+fn stable_versions() {
+    assert!(available("v2.1").is_none());
+    assert!(available("v2.1.0").is_none());
+    assert!(available("v2.2-beta").is_none());
+    assert_eq!(available("v2.10").as_deref(), Some("v2.10"));
 }
 #[test]
 fn versions() {

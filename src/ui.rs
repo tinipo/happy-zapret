@@ -81,6 +81,9 @@ struct App {
     job: String,
     work: Option<JoinHandle<Result<()>>>,
     tick: usize,
+    frame: usize,
+    release: Option<String>,
+    lookup: Option<JoinHandle<Result<String>>>,
     version: String,
     waiting: bool,
 }
@@ -146,6 +149,9 @@ impl App {
             job: String::new(),
             work: None,
             tick: 0,
+            frame: 0,
+            release: None,
+            lookup: None,
             version,
             waiting: false,
         };
@@ -230,7 +236,26 @@ impl App {
                         0,
                     )
                 }
-                c.girl(&self.art, 453, 63, self.tick, false, 211);
+                if let Some(tag) = &self.release {
+                    c.fill(433, 82, 243, 133, 18);
+                    c.fill(433, 82, 243, 1, 145);
+                    c.text(448, 95, 190, 13, "ОБНОВЛЕНИЕ", 198, true, false, 0);
+                    c.button(636, 84, 38, 34, "╳", "later", 2);
+                    c.text(
+                        448,
+                        122,
+                        214,
+                        17,
+                        &format!("happy zapret {tag}"),
+                        255,
+                        true,
+                        true,
+                        0,
+                    );
+                    c.button(448, 160, 213, 38, "Посмотреть релиз ↗", "releases", 1);
+                } else {
+                    c.girl(&self.art, 453, 63, self.frame, false, 211);
+                }
                 for x in [417, 682] {
                     for y in [66, 208] {
                         c.t(x, y, 13, 14, "+")
@@ -259,7 +284,7 @@ impl App {
                         &format!(
                             "{} / {}",
                             s.iter().filter(|x| **x >= 0).count(),
-                            if self.job == "compare" || self.job == "scan" && n < 85 {
+                            if (self.job == "compare" || self.job == "scan") && n < 85 {
                                 3
                             } else {
                                 5
@@ -387,7 +412,7 @@ impl App {
                 c.text(300, 12, 67, 14, &pct, 255, true, false, 2);
                 c.button(375, 4, 36, 34, "╳", "dismiss", 2);
                 c.label(17, 41, 278, 18, &format!("{}   /   {g}", self.alt));
-                c.girl(&self.art, 298, 39, self.tick, true, 106);
+                c.girl(&self.art, 298, 39, self.frame, true, 106);
                 for (i, s) in self.data.iter().enumerate() {
                     c.t(
                         18,
@@ -445,7 +470,7 @@ impl App {
                 for (i, t) in lines.iter().enumerate() {
                     c.label(27, 139 + i as i32 * 21, 409, 15, t)
                 }
-                c.girl(&self.art, 435, 62, self.tick, false, 171);
+                c.girl(&self.art, 435, 62, self.frame, false, 171);
                 for x in [421, 609] {
                     for y in [66, 188] {
                         c.t(x, y, 14, 14, "+")
@@ -779,7 +804,14 @@ pub fn run(mode: &str) -> Result<()> {
         c.place(h, false);
         mini.place(pop, true);
         let mut style = 99;
-        let mut start = (!setup && mode == "/startup").then(|| Instant::now() + ms(7500));
+        let animation_start = Instant::now();
+        let mut was_open = false;
+        let mut start = (!setup && mode == "/startup").then(Instant::now);
+        if start.is_some() {
+            app.toast = true;
+            app.status = "Ожидаю сеть…".into();
+            app.progress = 0;
+        }
         if !setup && start.is_none() {
             if mode == "/trayscan" {
                 app.act(h, "scan")?;
@@ -787,7 +819,8 @@ pub fn run(mode: &str) -> Result<()> {
                 app.launch("check")
             }
         }
-        SetTimer(h, 1, 100, None);
+
+        PostMessageW(h, WM_TIMER, 1, 0);
         let mut msg = MSG::default();
         let mut idle = 0;
         let mut net_waits = 0;
@@ -796,17 +829,20 @@ pub fn run(mode: &str) -> Result<()> {
             let canvas = if is_pop { &mut mini } else { &mut c };
             let mut id = String::new();
             match msg.message {
-                WM_TIMER => {
+                WM_TIMER if msg.hwnd == h && msg.wParam == 1 => {
                     if start.is_some_and(|s| Instant::now() >= s) {
-                        if net_waits < 20 && !network_available() {
+                        if net_waits < 60 && !network_available() {
                             net_waits += 1;
-                            start = Some(Instant::now() + ms(1500))
+                            start = Some(Instant::now() + ms(500))
                         } else {
                             start = None;
                             app.launch("check")
                         }
                     }
                     app.poll();
+                    // Re-align with the animation timeline instead of accumulating timer drift.
+                    let delay = 100 - animation_start.elapsed().as_millis() % 100;
+                    SetTimer(h, 1, delay.max(10) as u32, None);
                     if !app.visible
                         && !app.toast
                         && !app.waiting
@@ -896,6 +932,12 @@ pub fn run(mode: &str) -> Result<()> {
                     _ => {}
                 }
             }
+            let main_open = !app.setup && app.visible && IsIconic(h) == 0;
+            if main_open && !was_open && app.lookup.is_none() {
+                app.lookup = Some(thread::spawn(latest_app_tag));
+            }
+            was_open = main_open;
+            app.frame = app.art.frame(animation_start.elapsed());
             if page != app.page {
                 page = app.page;
                 c = Canvas::new(page.size().0, page.size().1);
@@ -935,6 +977,31 @@ pub fn run(mode: &str) -> Result<()> {
 }
 
 #[test]
+fn animation_timing() {
+    let art = Art::load();
+    for t in [
+        0, 20, 50, 99, 100, 101, 110, 220, 220, 390, 400, 799, 800, 860, 35711,
+    ] {
+        assert_eq!(art.frame(ms(t)), (t / 100 % 8) as usize)
+    }
+}
+#[test]
+fn toast_lifetime() {
+    let mut app = App::new(false);
+    app.toast = true;
+    app.work = Some(thread::spawn(|| Ok(())));
+    while app.work.is_some() {
+        app.poll();
+        thread::yield_now();
+    }
+    assert!(app.toast);
+    let remain = app.until.unwrap().saturating_duration_since(Instant::now());
+    assert!(remain > ms(1800) && remain <= ms(2000));
+    app.until = Some(Instant::now());
+    app.poll();
+    assert!(!app.toast);
+}
+#[test]
 fn previews() {
     let mut a = App::new(true);
     a.table();
@@ -945,7 +1012,7 @@ fn previews() {
     ];
     a.alt = "ALT13".into();
     a.when = clock();
-    a.tick = 1;
+    a.frame = 1;
     a.progress = 100;
     a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 16".into();
     a.tg_version = "v1.12.0 / актуально".into();
@@ -960,7 +1027,7 @@ fn previews() {
         a.progress = if page == Setup { 0 } else { 100 };
         a.status = match page {
             Setup => "Активный профиль продолжит работать.",
-            Updates => "Для проверки нужен доступ через Git или GitHub CLI.",
+            Updates => "Проверка последнего релиза на GitHub.",
             _ => "ALT13 · Все тесты пройдены",
         }
         .into();
@@ -969,6 +1036,13 @@ fn previews() {
         a.render(&mut c, page);
         assert!(!c.hits.is_empty());
         c.snap(name);
+        if page == Main {
+            a.release = Some("v2.2".into());
+            a.render(&mut c, page);
+            c.snap("notice");
+            assert_eq!(c.hits.iter().filter(|x| x.1 == "later").count(), 1);
+            a.release = None;
+        }
     }
 }
 #[test]

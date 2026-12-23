@@ -91,7 +91,7 @@ impl App {
             self.waiting = true;
             self.status = "Ожидаю завершения внешнего zapret".into();
             self.toast = true;
-            self.until = Some(Instant::now() + ms(9000));
+            self.until = Some(Instant::now() + ms(2000));
             return;
         }
         self.job = job.into();
@@ -144,6 +144,21 @@ impl App {
     }
     fn poll(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if self.lookup.as_ref().is_some_and(|job| job.is_finished()) {
+            match self.lookup.take().unwrap().join() {
+                Ok(Ok(tag)) => {
+                    log(
+                        home().join("watch.log"),
+                        &format!("Версия happy zapret на GitHub · {tag}"),
+                    );
+                    self.release = available(&tag)
+                }
+                _ => log(
+                    home().join("watch.log"),
+                    "Не удалось проверить версию happy zapret на GitHub",
+                ),
+            }
+        }
         if self.work.is_some() {
             let s = STATUS.lock().unwrap().clone();
             if !s.is_empty() {
@@ -185,11 +200,11 @@ impl App {
                         }
                     }
                 }
-                self.until = Some(Instant::now() + ms(9000));
+                self.until = Some(Instant::now() + ms(2000));
                 self.job.clear();
             }
         }
-        if self.until.is_some_and(|x| Instant::now() > x) {
+        if self.until.is_some_and(|x| Instant::now() >= x) {
             self.toast = false;
             self.until = None
         }
@@ -235,7 +250,17 @@ impl App {
         if self.work.is_some()
             && !matches!(
                 id,
-                "open" | "dismiss" | "cancel" | "min" | "glass" | "close" | "root" | "log" | "exit"
+                "later"
+                    | "releases"
+                    | "open"
+                    | "dismiss"
+                    | "cancel"
+                    | "min"
+                    | "glass"
+                    | "close"
+                    | "root"
+                    | "log"
+                    | "exit"
             )
         {
             return Ok(false);
@@ -265,6 +290,7 @@ impl App {
                 }
             }
             "dismiss" => self.toast = false,
+            "later" => self.release = None,
             "glass" => {
                 self.glass = (self.glass + 1) % 3;
                 atomic(home().join("glass.txt"), self.glass.to_string())?
@@ -311,7 +337,7 @@ impl App {
             }
             "updates" => {
                 self.page = Updates;
-                self.status = "Для проверки нужен доступ через Git или GitHub CLI.".into()
+                self.status = "Проверка последнего релиза на GitHub.".into()
             }
             "releases" => open(RELEASES),
             "paste" => {
