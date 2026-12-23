@@ -102,9 +102,16 @@ impl Canvas {
             let angle = t * (0.87 + i as f64 * 0.042) + phase;
             let depth = 0.5 + 0.5 * angle.cos();
             let proj = 1. / (1.95 - depth * 1.12);
-            let cx = ((0.5 + dx * proj + 0.022 * angle.sin()) * w as f64) as i32;
-            let cy = ((0.5 + dy * proj + 0.022 * angle.cos()) * h as f64) as i32;
+            let cx = ((0.5 + dx * 0.88 * proj + 0.022 * angle.sin()) * w as f64) as i32;
+            let cy = ((0.5 + dy * 0.70 * proj + 0.022 * angle.cos()) * h as f64) as i32;
             let size = 0.64 + 0.43 * depth;
+            let margin = |len: i32, extent: f64| {
+                ((extent * scale * size).ceil() as i32 + 2).min((len - 1) / 2)
+            };
+            let rx = margin(w, 39.);
+            let ry = margin(h, 46.);
+            let cx = cx.clamp(rx, w - 1 - rx);
+            let cy = cy.clamp(ry, h - 1 - ry);
             let near = ((depth - 0.58) / 0.28).clamp(0., 1.);
             let far = ((0.45 - depth) / 0.32).clamp(0., 1.);
             for (sprite, opacity) in [(glint, far), (spark, 1. - far - near), (flare, near)] {

@@ -226,7 +226,11 @@ impl App {
         self.visible = true;
     }
     fn main_art(&self, c: &mut Canvas) {
-        self.art_at(c, 476, 81, 158);
+        if self.look.art == 0 {
+            self.art_at(c, 471, 71, 180)
+        } else {
+            self.art_at(c, 476, 81, 158)
+        }
     }
     fn render(&self, c: &mut Canvas, page: Page) {
         c.start();
@@ -304,8 +308,9 @@ impl App {
                 } else {
                     self.main_art(c);
                 }
-                for x in [417, 682] {
-                    for y in [66, 208] {
+                let focus = self.look.art == 0 && self.release.is_none();
+                for x in if focus { [458, 635] } else { [417, 682] } {
+                    for y in if focus { [55, 218] } else { [66, 208] } {
                         c.t(x, y, 13, 14, "+")
                     }
                 }

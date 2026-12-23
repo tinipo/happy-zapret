@@ -10,6 +10,7 @@ pub struct Canvas {
     width: i32,
     height: i32,
     scale: f64,
+    art_cache: std::cell::RefCell<Option<ArtCache>>,
     fonts: HashMap<(i32, bool, bool), HFONT>,
     pub hot: String,
     pub hits: Vec<(RECT, String)>,
@@ -64,6 +65,7 @@ impl Canvas {
                 width,
                 height,
                 scale,
+                art_cache: Default::default(),
                 fonts: HashMap::new(),
                 hot: String::new(),
                 hits: vec![],
@@ -215,17 +217,26 @@ impl Canvas {
     pub fn girl(&self, art: &Art, x: i32, y: i32, frame: usize, width: i32) {
         unsafe {
             GdiFlush();
-            let a = width;
-            let b = a * 5 / 6;
-            let idx = SIZES.iter().position(|w| *w == width as usize).unwrap();
-            let f = &art.frames[SIZES.len() * frame + idx];
-            let (ww, hh) = (self.z(a), self.z(b));
-            for j in 0..hh {
-                for i in 0..ww {
-                    let dst = (self.z(y) + j) * self.width + self.z(x) + i;
-                    if dst >= 0 && dst < self.width * self.height {
-                        *self.bits.add(dst as usize) =
-                            gray(f[((j * b / hh) * a + i * a / ww) as usize] as u32)
+            let (w, h) = (self.z(width), self.z(width * 5 / 6));
+            let key = (art.mask, w, h);
+            let mut cache = self.art_cache.borrow_mut();
+            if cache.as_ref().map(|c| c.key) != Some(key) {
+                *cache = Some(ArtCache {
+                    key,
+                    frames: art.render(w as usize, h as usize),
+                });
+            }
+            let frames = &cache.as_ref().unwrap().frames;
+            let f = &frames[frame % frames.len()];
+            let (left, top) = (self.z(x), self.z(y));
+            for j in 0..h {
+                if !(0..self.height).contains(&(top + j)) {
+                    continue;
+                }
+                for i in 0..w {
+                    if (0..self.width).contains(&(left + i)) {
+                        *self.bits.add(((top + j) * self.width + left + i) as usize) =
+                            gray(f[(j * w + i) as usize] as u32);
                     }
                 }
             }
@@ -375,3 +386,25 @@ impl Canvas {
 }
 
 include!("starfield.rs");
+
+#[test]
+fn art_at_display_scales() {
+    let mut c = Canvas::new(410, 340);
+    for scale in [1., 1.25, 1.5] {
+        c.scale = scale;
+        for w in [180, 106, 98, 170, 132, 158] {
+            for art in [Art::load(), Art::mask()] {
+                for frame in 0..if art.mask { 1 } else { 8 } {
+                    c.start();
+                    c.girl(&art, 10, 10, frame, w);
+                    assert!(c.inside(9, 9, 11 + w, 11 + w * 5 / 6));
+                }
+            }
+        }
+        for i in 0..80 {
+            c.start();
+            c.starfield(10, 10, 158, i as f64 / 10.);
+            assert!(c.inside(9, 9, 169, 143));
+        }
+    }
+}

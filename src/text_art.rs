@@ -1,9 +1,21 @@
 pub struct Art {
+    mask: bool,
+}
+struct ArtCache {
+    key: (bool, i32, i32),
     frames: Vec<Vec<u8>>,
 }
-const SIZES: [usize; 5] = [158, 106, 98, 170, 132];
 impl Art {
     pub fn load() -> Self {
+        Self { mask: false }
+    }
+    pub fn mask() -> Self {
+        Self { mask: true }
+    }
+    fn render(&self, w: usize, h: usize) -> Vec<Vec<u8>> {
+        if self.mask {
+            return Self::mask_frames(w, h);
+        }
         // Saitamaar, 16 px. Each line stores a code point, advance and packed ink samples.
         let mut glyphs = HashMap::new();
         for row in include_str!("../assets/glyphs.txt").lines() {
@@ -31,14 +43,12 @@ impl Art {
                     x += step;
                 }
             }
-            for w in SIZES {
-                frames.push(resample(&points, w))
-            }
+            frames.push(resample(&points, w, h));
         }
-        assert_eq!(frames.len(), 8 * SIZES.len());
-        Self { frames }
+        assert_eq!(frames.len(), 8);
+        frames
     }
-    pub fn mask() -> Self {
+    fn mask_frames(w: usize, h: usize) -> Vec<Vec<u8>> {
         let mut points = vec![];
         for (y, l) in include_str!("../assets/mask.txt")
             .trim_start_matches('\u{feff}')
@@ -63,17 +73,18 @@ impl Art {
                 }
             }
         }
-        Self {
-            frames: SIZES.map(|w| resample(&points, w)).to_vec(),
-        }
+        vec![resample(&points, w, h)]
     }
     pub fn frame(&self, elapsed: Duration) -> usize {
-        (elapsed.as_millis() / 100 % (self.frames.len() / SIZES.len()) as u128) as usize
+        if self.mask {
+            0
+        } else {
+            (elapsed.as_millis() / 100 % 8) as usize
+        }
     }
 }
 // Filter directly into each target grid. Keep thin strokes visible without a second resize.
-fn resample(points: &[(usize, usize, f32)], w: usize) -> Vec<u8> {
-    let h = w * 5 / 6;
+fn resample(points: &[(usize, usize, f32)], w: usize, h: usize) -> Vec<u8> {
     let mut dst = vec![(0f32, 0f32); w * h];
     for &(x, y, v) in points {
         let fx = (x as f32 + 0.5) * w as f32 / 600. - 0.5;
@@ -91,6 +102,9 @@ fn resample(points: &[(usize, usize, f32)], w: usize) -> Vec<u8> {
         }
     }
     dst.into_iter()
-        .map(|(sum, peak)| (sum * (w * h) as f32 / 300000. * 1.8 + peak * 0.49) as u8)
+        .map(|(sum, peak)| {
+            let value = sum * (w * h) as f32 / 300000. * 1.65 + peak * 0.36;
+            (value * (value / 180.).clamp(0.58, 1.)) as u8
+        })
         .collect()
 }
