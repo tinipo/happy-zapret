@@ -68,8 +68,8 @@ pub fn grade(s: &Series) -> &'static str {
         "Cloudflare · высокий джиттер"
     } else if med(c) > 200 {
         "Cloudflare · высокая задержка"
-    } else if m > 1200 {
-        "Медленно"
+    } else if m >= 600 {
+        "Медленный HTTPS"
     } else if delta(a, false).max(delta(b, false)) > 500 {
         "Большой разброс"
     } else if m <= 400 {
@@ -392,6 +392,14 @@ fn speed_lab() -> Result<()> {
 }
 #[test]
 fn ranking() {
+    assert_eq!(
+        grade(&parse("ALT|3|599,599,599|600,600,600|100,100,100")),
+        "Медленный HTTPS"
+    );
+    assert_eq!(
+        grade(&parse("ALT|3|599,599,599|599,599,599|100,100,100")),
+        "Нормально"
+    );
     assert_eq!(score(&parse("ALT|3|142,131,89|203,137,151|71,68,70")), 428);
     let mut s = parse("ALT|3|150,160,170|100,100,100|48,50,52");
     assert_eq!(score(&s), 366);

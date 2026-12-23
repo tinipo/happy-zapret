@@ -230,6 +230,9 @@ impl App {
         self.toast = false;
         self.visible = true;
     }
+    fn main_art(&self, c: &mut Canvas) {
+        self.art_at(c, 476, 81, 158);
+    }
     fn render(&self, c: &mut Canvas, page: Page) {
         c.start();
         let busy = self.work.is_some();
@@ -249,7 +252,7 @@ impl App {
             Main => {
                 self.stars(c, 25, 9, 34);
                 c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
-                c.text(229, 17, 85, 14, "TEST", 187, true, false, 0);
+                c.text(229, 17, 85, 14, &format!("v{VERSION}"), 187, true, false, 0);
                 c.button(315, 9, 152, 34, "Выбрать папку…", "folders", 2);
                 c.button(476, 9, 119, 34, "Настройки", "settings", 2);
                 c.button(608, 7, 40, 38, "─", "min", 2);
@@ -304,7 +307,7 @@ impl App {
                     );
                     c.button(584, 160, 79, 38, "Позже", "later", 2);
                 } else {
-                    self.art_at(c, 453, 63, 211);
+                    self.main_art(c);
                 }
                 for x in [417, 682] {
                     for y in [66, 208] {
@@ -542,7 +545,7 @@ impl App {
             Setup => {
                 c.icon(24, 11, 32);
                 c.text(67, 15, 173, 17, NAME, 255, true, true, 0);
-                c.t(418, 17, 168, 14, &format!("TEST  /  {VERSION}"));
+                c.t(418, 17, 168, 14, &format!("SETUP  /  {VERSION}"));
                 c.fill(26, 55, 608, 1, 80);
                 let upgrade = exe().exists();
                 let verb = if !upgrade {
@@ -572,7 +575,7 @@ impl App {
                     c.label(27, 139 + i as i32 * 21, 409, 15, t)
                 }
                 if let Some(art) = &self.art {
-                    c.girl(art, 435, 62, self.frame, false, 171);
+                    c.girl(art, 456, 82, self.frame, false, 132);
                 }
                 for x in [421, 609] {
                     for y in [66, 188] {
@@ -649,13 +652,7 @@ impl App {
             Updates => {
                 c.t(24, 16, 300, 16, "ОБНОВЛЕНИЯ");
                 c.fill(24, 55, 532, 1, 80);
-                c.t(
-                    24,
-                    72,
-                    475,
-                    19,
-                    &format!("happy zapret   /   v{VERSION} TEST"),
-                );
+                c.t(24, 72, 475, 19, &format!("happy zapret   /   v{VERSION}"));
                 c.label(24, 108, 532, 14, &self.status);
                 if busy {
                     prog(c, 24, 144, 532, n);
@@ -1237,7 +1234,7 @@ fn previews() {
             a.look.art = 0;
         }
         if page == Main {
-            a.release = Some("v2.3".into());
+            a.release = Some("v2.4".into());
             a.render(&mut c, page);
             c.snap("notice");
             assert_eq!(c.hits.iter().filter(|x| x.1 == "self").count(), 1);
@@ -1260,4 +1257,18 @@ fn live() -> Result<()> {
     println!("{:?}", measure(&p.alt, 5, 0, 85)?);
     println!("{:?} {:?} {:?}", latest(), tg_release(), latest_app_tag());
     Ok(())
+}
+
+#[test]
+fn stars_inside_corners() {
+    let mut a = App::new(false);
+    a.look.art = 1;
+    a.look.motion = true;
+    let mut c = Canvas::new(720, 610);
+    for i in 0..80 {
+        c.start();
+        a.art_time = i as f64 / 10.;
+        a.main_art(&mut c);
+        assert!(c.inside(424, 77, 688, 218));
+    }
 }

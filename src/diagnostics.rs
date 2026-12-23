@@ -18,7 +18,6 @@ pub struct Diagnostics {
     pub ping: Vec<String>,
 }
 fn tls(url: &str, version: &str) -> String {
-    let now = Instant::now();
     let Ok(out) = hidden(sys("curl.exe"))
         .args([
             "-q",
@@ -31,7 +30,7 @@ fn tls(url: &str, version: &str) -> String {
             "-o",
             "NUL",
             "-w",
-            "%{http_code}",
+            "%{http_code} %{time_appconnect} %{time_total}",
             &format!("--tlsv{version}"),
             "--tls-max",
             version,
@@ -49,11 +48,28 @@ fn tls(url: &str, version: &str) -> String {
         }
         .into();
     }
-    format!(
-        "{} · {} мс",
-        String::from_utf8_lossy(&out.stdout),
-        now.elapsed().as_millis()
-    )
+    tls_times(&String::from_utf8_lossy(&out.stdout))
+}
+fn tls_times(line: &str) -> String {
+    let mut fields = line.split_whitespace();
+    let code = fields.next().unwrap_or("—");
+    let mut next = || {
+        fields
+            .next()?
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite() && *x >= 0.)
+            .map(|x| (1000. * x).round() as u64)
+    };
+    match (next(), next()) {
+        (Some(tls), Some(total)) => format!("{code} · {tls} / {total} мс"),
+        _ => "Нет данных".into(),
+    }
+}
+#[test]
+fn diagnostic_units() {
+    assert_eq!(tls_times("204 0.4551 0.6160"), "204 · 455 / 616 мс");
+    assert_eq!(tls_times("200"), "Нет данных");
 }
 fn transfer() -> Result<String> {
     let c = reqwest::blocking::Client::builder()

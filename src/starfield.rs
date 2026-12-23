@@ -175,3 +175,17 @@ fn starfield_preview() {
         previous = frame;
     }
 }
+
+#[cfg(test)]
+impl Canvas {
+    pub fn inside(&self, left: i32, top: i32, right: i32, bottom: i32) -> bool {
+        let px =
+            unsafe { std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize) };
+        let (l, t, r, b) = (self.z(left), self.z(top), self.z(right), self.z(bottom));
+        px.iter().enumerate().all(|(i, v)| {
+            *v == 0
+                || ((l..r).contains(&(i as i32 % self.width))
+                    && (t..b).contains(&(i as i32 / self.width)))
+        }) && px.iter().any(|v| *v != 0)
+    }
+}

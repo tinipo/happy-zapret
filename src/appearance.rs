@@ -119,7 +119,7 @@ impl App {
     }
     fn appearance(&self, c: &mut Canvas) {
         c.icon(22, 9, 32);
-        c.t(65, 17, 300, 17, "ОФОРМЛЕНИЕ  /  TEST");
+        c.t(65, 17, 300, 17, "ОФОРМЛЕНИЕ");
         c.fill(24, 56, 592, 1, 80);
         c.text(25, 75, 322, 24, "Внешний вид", 255, false, true, 0);
         c.label(26, 113, 340, 14, "Общие настройки окна и уведомления");
@@ -183,7 +183,7 @@ impl App {
             if self.glass == 0 { "blur" } else { "" },
             0,
         );
-        self.art_at(c, 385, 75, 211);
+        self.art_at(c, 411, 91, 170);
         for x in [373, 603] {
             for y in [75, 230] {
                 c.t(x, y, 15, 14, "+")

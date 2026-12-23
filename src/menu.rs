@@ -53,7 +53,7 @@ impl App {
         item(
             root,
             0,
-            &format!("happy zapret   ·   TEST   /   {alt}   ·   {state}"),
+            &format!("happy zapret   ·   v{VERSION}   /   {alt}   ·   {state}"),
             false,
         );
         item(
