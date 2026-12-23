@@ -17,6 +17,7 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 mod bench;
+mod diagnostics;
 use bench::*;
 mod setup;
 use setup::*;
@@ -251,7 +252,9 @@ fn report(n: i32, msg: &str, row: &str) {
             );
         }
     } else {
-        log(home().join("watch.log"), &msg);
+        if !cfg!(test) {
+            log(home().join("watch.log"), &msg);
+        }
         *STATUS.lock().unwrap() = out;
     }
 }
@@ -307,7 +310,7 @@ impl Profile {
                 "Профиль изменён извне"
             );
             terminate(id, &self.root.join(r"bin\winws2.exe"))?;
-            thread::sleep(ms(350));
+            thread::sleep(ms(150));
         }
         Ok(())
     }
@@ -331,7 +334,11 @@ impl Profile {
             }
             thread::sleep(ms(100));
         }
-        thread::sleep(ms(1250));
+        let begin = Instant::now();
+        while active(&self.root)?.is_none() && begin.elapsed() < ms(2500) {
+            thread::sleep(ms(80));
+        }
+        thread::sleep(ms(400));
         self.owned = active(&self.root)?.context("ALT не запустился")?;
         Ok(())
     }
@@ -356,10 +363,15 @@ impl Profile {
         }
         for i in 0..2 {
             let s = measure(&a, 5, 4 + 47 * i, 42)?;
-            if score(&s) >= 0 && active(&self.root)?.is_some() {
+            if score(&s) >= 0
+                && active(&self.root)?.is_some()
+                && (i == 1 || s[3..5].iter().all(|v| !v.contains(&-1)))
+            {
                 return self.complete(
                     &s,
-                    if s[2].contains(&-1) {
+                    if s[3..5].iter().any(|v| v.contains(&-1)) {
+                        "Сбои CDN · см. детали"
+                    } else if s[2].contains(&-1) {
                         "Сбои Cloudflare"
                     } else {
                         "Все тесты пройдены"
@@ -398,7 +410,7 @@ impl Profile {
         let mut candidates = vec![];
         for (i, a) in list.iter().enumerate() {
             cancelled()?;
-            let p = 5 + (75 * i / list.len()) as i32;
+            let p = 4 + (57 * i / list.len()) as i32;
             report(
                 p,
                 &format!("Подбор {} из {} · {}", i + 1, list.len(), short(a)),
@@ -419,30 +431,58 @@ impl Profile {
                 prior = s.clone()
             }
             if score(&s) >= 0 {
-                candidates.push((score(&s), a, !s[2].contains(&-1)))
+                candidates.push((score(&s), a, i))
             }
         }
         cancelled()?;
-        if mode == "compare" {
-            self.stop()?;
-            self.start(old)?;
-            atomic(vault().join("comparison.txt"), rows.join("\n"))?;
-            return self.complete(&prior, "Сравнение завершено");
-        }
         candidates.sort_by_key(|x| x.0);
-        for (i, (_, a, _)) in candidates.iter().enumerate() {
+        let mut finalists = Vec::new();
+        // Keep both stages. A short sample and ten confirmation samples have different scores.
+        for (_, a, index) in candidates {
             cancelled()?;
-            self.stop()?;
-            if self.start(a).is_err() {
+            if self.alt != *a || active(&self.root)?.is_none() {
+                self.stop()?;
+                if self.start(a).is_err() {
+                    rows[index] = short(a).into();
+                    continue;
+                }
+            }
+            let p = 64 + finalists.len() as i32 * 11;
+            let s = measure(a, 10, p, 10)?;
+            if active(&self.root)?.is_none() {
+                rows[index] = short(a).into();
                 continue;
             }
-            let s = measure(a, 5, 86, 10)?;
-            if score(&s) >= 0
-                && active(&self.root)?.is_some()
-                && (!s[2].contains(&-1) || !candidates[i + 1..].iter().any(|x| x.2))
-            {
-                return self.complete(&s, "Подбор завершён");
+            rows[index] = row(a, &s);
+            if a == old {
+                prior = s.clone()
             }
+            if score(&s) >= 0 {
+                finalists.push((score(&s), a, s));
+                if finalists.len() == 3 {
+                    break;
+                }
+            }
+        }
+        finalists.sort_by_key(|f| f.0);
+        cancelled()?;
+        atomic(vault().join("comparison.txt"), rows.join("\n"))?;
+        if mode == "compare" {
+            if self.alt != old || active(&self.root)?.is_none() {
+                self.stop()?;
+                self.start(old)?;
+            }
+            return self.complete(&prior, "Сравнение завершено");
+        }
+        for (_, a, s) in finalists {
+            cancelled()?;
+            if self.alt != *a || active(&self.root)?.is_none() {
+                self.stop()?;
+                if self.start(a).is_err() {
+                    continue;
+                }
+            }
+            return self.complete(&s, "Подбор завершён");
         }
         bail!("Нет рабочего ALT · возвращаю {}", short(old))
     }

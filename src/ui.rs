@@ -8,6 +8,8 @@ enum Page {
     Setup,
     Updates,
     Table,
+    Details,
+    Diag,
     Folders,
     Toast,
 }
@@ -18,7 +20,7 @@ impl Page {
             Main => (720, 610),
             Setup => (660, 534),
             Updates => (580, 420),
-            Table => (850, 672),
+            Details | Diag | Table => (850, 672),
             Folders => (660, 470),
             Toast => (418, 210),
         }
@@ -68,6 +70,10 @@ struct App {
     installed: bool,
     choice: String,
     dirs: Vec<P>,
+    selected: Option<usize>,
+    diag: diagnostics::Diagnostics,
+    probing: Option<JoinHandle<diagnostics::Diagnostics>>,
+    tails: bool,
     rows: Vec<(String, Series)>,
     offset: usize,
     progress: i32,
@@ -132,6 +138,10 @@ impl App {
             choice,
             dirs,
             rows: vec![],
+            selected: None,
+            diag: Default::default(),
+            probing: None,
+            tails: false,
             offset: 0,
             progress: 0,
             status: if setup {
@@ -181,7 +191,9 @@ impl App {
             .lines()
             .map(|s| (s.split('|').next().unwrap_or("").into(), parse(s)))
             .collect();
-        self.rows.sort_by_key(|(_, s)| score(s) as u32);
+        self.selected = None;
+        self.rows
+            .sort_by_key(|(_, s)| (score(s) < 0, s[0].len() != 10, score(s) as u32));
         self.page = Table;
         self.offset = 0;
         self.toast = false;
@@ -221,6 +233,7 @@ impl App {
                 c.fill(26, 55, 668, 1, 80);
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
                 c.t(315, 77, 92, 14, &clock()[6..]);
+                c.button(263, 114, 133, 36, "Замеры  →", "details", 0);
                 c.text(23, 97, 372, 65, &self.alt, 255, true, true, 0);
                 c.label(28, 168, 385, 21, g);
                 if !self.when.is_empty() {
@@ -261,7 +274,7 @@ impl App {
                         c.t(x, y, 13, 14, "+")
                     }
                 }
-                for (i, s) in self.data.iter().enumerate() {
+                for (i, s) in self.data[..3].iter().enumerate() {
                     let x = 26 + 226 * i as i32;
                     c.fill(x, 245, 216, 139, 12);
                     c.fill(x, 245, 216, 1, 100);
@@ -284,10 +297,21 @@ impl App {
                         &format!(
                             "{} / {}",
                             s.iter().filter(|x| **x >= 0).count(),
-                            if (self.job == "compare" || self.job == "scan") && n < 85 {
+                            if busy
+                                && matches!(self.job.as_str(), "compare" | "scan" | "check")
+                                && n < 100
+                                && self.status.contains("из 10")
+                            {
+                                10
+                            } else if busy
+                                && matches!(self.job.as_str(), "compare" | "scan")
+                                && n < 64
+                            {
                                 3
-                            } else {
+                            } else if busy && n < 100 {
                                 5
+                            } else {
+                                s.len().max(1)
                             }
                         ),
                         218,
@@ -315,17 +339,19 @@ impl App {
                         false,
                         0,
                     );
-                    for j in 0..5 {
-                        let xx = x + 143 + j * 13;
+                    let bars = s.len().max(5);
+                    for j in 0..bars as i32 {
+                        let dx = 65 / bars as i32;
+                        let xx = x + 143 + j * dx;
                         let v = s.get(j as usize).copied().unwrap_or_default();
                         let h = if v < 0 {
                             44
                         } else {
                             (v * 44 / if i == 2 { 300 } else { 1200 }).clamp(2, 44)
                         };
-                        c.fill(xx, 293, 8, 44, 22);
-                        c.fill(xx, 337 - h, 8, h, if v < 0 { 63 } else { 238 });
-                        c.target(xx, 293, 9, 44, &format!("bar{i}:{v}"))
+                        c.fill(xx, 293, dx - 3, 44, 22);
+                        c.fill(xx, 337 - h, dx - 3, h, if v < 0 { 63 } else { 238 });
+                        c.target(xx, 293, dx, 44, &format!("bar{i}:{v}"))
                     }
                 }
                 c.fill(26, 395, 668, 51, 13);
@@ -413,7 +439,7 @@ impl App {
                 c.button(375, 4, 36, 34, "╳", "dismiss", 2);
                 c.label(17, 41, 278, 18, &format!("{}   /   {g}", self.alt));
                 c.girl(&self.art, 298, 39, self.frame, true, 106);
-                for (i, s) in self.data.iter().enumerate() {
+                for (i, s) in self.data[..3].iter().enumerate() {
                     c.t(
                         18,
                         71 + 15 * i as i32,
@@ -426,10 +452,21 @@ impl App {
                             if i == 2 { "J" } else { "Δ" },
                             val(delta(s, i == 2)),
                             s.iter().filter(|x| **x >= 0).count(),
-                            if self.job == "compare" || self.job == "scan" && n < 85 {
+                            if busy
+                                && matches!(self.job.as_str(), "compare" | "scan" | "check")
+                                && n < 100
+                                && self.status.contains("из 10")
+                            {
+                                10
+                            } else if busy
+                                && matches!(self.job.as_str(), "compare" | "scan")
+                                && n < 64
+                            {
                                 3
-                            } else {
+                            } else if busy && n < 100 {
                                 5
+                            } else {
+                                s.len().max(1)
                             }
                         ),
                     )
@@ -595,38 +632,45 @@ impl App {
                     c.button(314, 400, 320, 42, "Скачать с GitHub", "download", 0)
                 }
             }
+            Details => self.details(c),
+            Diag => self.diagnostic(c),
             Table => {
-                c.text(24, 17, 365, 22, "Сравнение ALT", 255, false, true, 0);
-                c.t(
-                    651,
-                    23,
-                    135,
-                    15,
-                    &format!("Активен {}", short(&self.profile.alt)),
+                self.views(c, Table);
+                c.button(
+                    455,
+                    11,
+                    132,
+                    36,
+                    if self.tails {
+                        "P95  ⇄"
+                    } else {
+                        "Медианы  ⇄"
+                    },
+                    "tails",
+                    0,
                 );
                 let mut hint =
-                    "Медианы в мс. Наведите на строку, чтобы увидеть все замеры.".to_string();
-                let xs = [26, 132, 244, 352, 475, 587, 683];
+                    "Нажмите на строку для деталей. Финалисты отмечены ★ и показаны первыми."
+                        .to_string();
+                let xs = [26, 124, 224, 320, 430, 510, 604, 683];
                 for (x, t) in xs.into_iter().zip([
                     "Профиль",
                     "YouTube",
                     "Discord",
                     "Cloudflare",
                     "Джиттер",
+                    "Успех",
                     "Балл",
                     "Выбор",
                 ]) {
-                    c.text(x, 92, 108, 14, t, 207, true, false, 0)
+                    c.text(x, 95, 98, 14, t, 207, true, false, 0)
                 }
                 for (i, (a, s)) in self.rows.iter().enumerate().skip(self.offset).take(14) {
                     let y = 120 + 34 * (i - self.offset) as i32;
                     let active = a == short(&self.profile.alt);
                     let hot = c.hot == format!("row{i}") || c.hot == format!("pick{i}");
                     if hot {
-                        hint = format!(
-                            "YouTube {:?}  ·  Discord {:?}  ·  Cloudflare {:?}",
-                            s[0], s[1], s[2]
-                        )
+                        hint=format!("{a}   /   {} серий   ·   успех {}   ·   нажмите для просмотра всех замеров",s[0].len(),stability(s));
                     }
                     c.fill(
                         16,
@@ -649,7 +693,11 @@ impl App {
                         y + 6,
                         98,
                         15,
-                        &format!("{a}{}", if active { "  •" } else { "" }),
+                        &format!(
+                            "{a}{}{}",
+                            if s[0].len() == 10 { " ★" } else { "" },
+                            if active { " •" } else { "" }
+                        ),
                     );
                     for j in 0..3 {
                         c.t(
@@ -659,13 +707,14 @@ impl App {
                             15,
                             &format!(
                                 "{}{}",
-                                val(med(&s[j])),
+                                val(if self.tails { p95(&s[j]) } else { med(&s[j]) }),
                                 if s[j].contains(&-1) { " !" } else { "" }
                             ),
                         )
                     }
-                    c.t(475, y + 6, 80, 15, &val(delta(&s[2], true)));
-                    c.t(587, y + 6, 80, 15, &val(score(s)));
+                    c.t(430, y + 6, 76, 15, &val(delta(&s[2], true)));
+                    c.t(510, y + 6, 85, 15, &stability(s));
+                    c.t(604, y + 6, 66, 15, &val(score(s)));
                     let pick = format!("pick{i}");
                     c.button(
                         672,
@@ -683,7 +732,7 @@ impl App {
                         if i == 0 { 1 } else { 2 },
                     )
                 }
-                c.label(25, 52, 805, 14, &hint);
+                c.label(25, 65, 805, 14, &hint);
                 c.label(24,602,808,13,"Меньше балл — лучше.   !  Есть ошибки.   —  Нет данных или ALT исключён из автоподбора.");
                 c.label(
                     24,
@@ -699,6 +748,7 @@ impl App {
 }
 
 include!("actions.rs");
+include!("views.rs");
 fn tray() -> HWND {
     unsafe { FindWindowW(w("HappyZapret.Idle").as_ptr(), null()) }
 }
@@ -1005,12 +1055,12 @@ fn toast_lifetime() {
 fn previews() {
     let mut a = App::new(true);
     a.table();
-    a.data = [
-        vec![106, 88, 93, 128, 96],
-        vec![195, 120, 183, 182, 133],
-        vec![68, 72, 68, 67, 75],
-    ];
+    a.data = parse("ALT13|5|106,88,93,128,96|195,120,183,182,133|68,72,68,67,75|223|112");
     a.alt = "ALT13".into();
+    if let Some((name, data)) = a.rows.iter().find(|(name, _)| name == "ALT5") {
+        a.alt = name.clone();
+        a.data = data.clone();
+    }
     a.when = clock();
     a.frame = 1;
     a.progress = 100;
@@ -1022,15 +1072,16 @@ fn previews() {
         (Toast, "notification"),
         (Updates, "update"),
         (Table, "compare"),
+        (Details, "details"),
+        (Diag, "diagnostics"),
         (Folders, "folders"),
     ] {
         a.progress = if page == Setup { 0 } else { 100 };
         a.status = match page {
-            Setup => "Активный профиль продолжит работать.",
-            Updates => "Проверка последнего релиза на GitHub.",
-            _ => "ALT13 · Все тесты пройдены",
-        }
-        .into();
+            Setup => "Активный профиль продолжит работать.".into(),
+            Updates => "Проверка последнего релиза на GitHub.".into(),
+            _ => format!("{} · {}", a.alt, grade(&a.data)),
+        };
         let (x, y) = page.size();
         let mut c = Canvas::new(x, y);
         a.render(&mut c, page);

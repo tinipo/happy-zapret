@@ -144,6 +144,9 @@ impl App {
     }
     fn poll(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if self.probing.as_ref().is_some_and(|t| t.is_finished()) {
+            self.diag = self.probing.take().unwrap().join().unwrap_or_default();
+        }
         if self.lookup.as_ref().is_some_and(|job| job.is_finished()) {
             match self.lookup.take().unwrap().join() {
                 Ok(Ok(tag)) => {
@@ -276,6 +279,10 @@ impl App {
             "close" => match self.page {
                 Setup => return Ok(self.work.is_none()),
                 Main => self.visible = false,
+                Details if self.selected.is_some() => {
+                    self.selected = None;
+                    self.page = Table
+                }
                 _ => self.page = if self.setup { Setup } else { Main },
             },
             "min" => unsafe {
@@ -335,6 +342,24 @@ impl App {
                 atomic(home().join("cancel"), "cancel")?;
                 self.status = "Отменяю…".into()
             }
+            "details" => {
+                self.selected = None;
+                self.page = Details
+            }
+            "history" => self.table(),
+            "diag" => {
+                self.selected = None;
+                self.page = Diag
+            }
+            "diagnose" if self.probing.is_none() => {
+                self.diag = Default::default();
+                self.probing = Some(thread::spawn(diagnostics::run));
+            }
+            "tails" => self.tails = !self.tails,
+            x if x.starts_with("row") => {
+                self.selected = Some(x[3..].parse()?);
+                self.page = Details
+            }
             "updates" => {
                 self.page = Updates;
                 self.status = "Проверка последнего релиза на GitHub.".into()
@@ -360,9 +385,9 @@ impl App {
             "scan" | "compare" => {
                 self.visible = true;
                 if ask(if id == "scan" {
-                    "Проверить все ALT и выбрать лучший? Связь может прерываться."
+                    "Проверить все ALT и сравнить тройку лучших по 10 сериям? Связь может прерываться."
                 } else {
-                    "Проверить все ALT и открыть таблицу? До выбора вернётся текущий профиль. Связь может прерываться."
+                    "Проверить все ALT, уточнить тройку лучших и открыть таблицу? До выбора вернётся текущий профиль. Связь может прерываться."
                 }) {
                     self.launch(id)
                 }

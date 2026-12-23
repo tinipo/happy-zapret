@@ -1,7 +1,7 @@
 use super::*;
 use reqwest::blocking::Client;
 use std::io::Read;
-pub type Series = [Vec<i32>; 3];
+pub type Series = [Vec<i32>; 12];
 pub fn med(v: &[i32]) -> i32 {
     let mut a: Vec<_> = v.iter().copied().filter(|n| *n >= 0).collect();
     a.sort();
@@ -34,7 +34,8 @@ pub fn delta(v: &[i32], j: bool) -> i32 {
         *d.iter().max().unwrap()
     }
 }
-pub fn score([a, b, c]: &Series) -> i32 {
+fn primary(s: &Series) -> i32 {
+    let (a, b, c) = (&s[0], &s[1], &s[2]);
     if a.is_empty()
         || b.len() != a.len()
         || c.len() != a.len()
@@ -53,12 +54,14 @@ pub fn score([a, b, c]: &Series) -> i32 {
         }
 }
 pub fn grade(s: &Series) -> &'static str {
-    let [a, b, c] = s;
+    let (a, b, c) = (&s[0], &s[1], &s[2]);
     let m = med(a).max(med(b));
     if a.is_empty() {
         "Ожидание"
     } else if score(s) < 0 {
         "Есть сбои"
+    } else if s[3..].iter().any(|v| v.contains(&-1)) {
+        "Сбои сервисов"
     } else if c.contains(&-1) {
         "Сбои Cloudflare"
     } else if delta(c, true) > 40 {
@@ -92,7 +95,7 @@ pub fn parse(line: &str) -> Series {
         it.next()
             .unwrap_or("")
             .split(',')
-            .take(5)
+            .take(10)
             .filter_map(|x| x.parse().ok())
             .filter(|x| (-1..=60000).contains(x))
             .collect()
@@ -109,6 +112,12 @@ fn client() -> Result<Client> {
 fn probe(url: &str, status: u16, marker: &str) -> i32 {
     (|| -> Result<i32> {
         let cl = client()?;
+        Ok(request(&cl, url, status, marker))
+    })()
+    .unwrap_or(-1)
+}
+fn request(cl: &Client, url: &str, status: u16, marker: &str) -> i32 {
+    (|| -> Result<i32> {
         let t = Instant::now();
         let mut r = cl.get(url).send()?;
         ensure!(r.status() == status);
@@ -147,69 +156,244 @@ fn cloud(cl: &Client) -> i32 {
     })()
     .unwrap_or(-1)
 }
+pub const NAMES: [&str; 12] = [
+    "YouTube",
+    "Discord API",
+    "Cloudflare",
+    "Googlevideo",
+    "Discord CDN",
+    "Discord Gateway",
+    "Discord Updates",
+    "youtu.be",
+    "Google",
+    "Gstatic",
+    "Cloudflare Web",
+    "Cloudflare CDN",
+];
+const EXTRA: [&str; 9] = [
+    "https://redirector.googlevideo.com/report_mapping",
+    "https://cdn.discordapp.com/embed/avatars/0.png",
+    "https://gateway.discord.gg/",
+    "https://updates.discord.com/",
+    "https://youtu.be/",
+    "https://www.google.com/generate_204",
+    "https://www.gstatic.com/generate_204",
+    "https://www.cloudflare.com/cdn-cgi/trace",
+    "https://cdnjs.cloudflare.com/",
+];
+pub fn p95(a: &[i32]) -> i32 {
+    let mut v: Vec<_> = a.iter().copied().filter(|x| *x >= 0).collect();
+    v.sort_unstable();
+    if v.is_empty() {
+        -1
+    } else {
+        v[(v.len() * 95).div_ceil(100) - 1]
+    }
+}
+pub fn stability(s: &Series) -> String {
+    let all = s.iter().map(Vec::len).sum::<usize>();
+    if all == 0 {
+        return "—".into();
+    }
+    let good = s.iter().flatten().filter(|n| **n >= 0).count();
+    format!("{:.1}%", good as f64 * 100. / all as f64)
+}
+pub fn score(s: &Series) -> i32 {
+    let base = primary(s);
+    if base < 0 {
+        return -1;
+    }
+    let mut penalty = 0;
+    for (i, v) in s.iter().enumerate().skip(3) {
+        if v.contains(&-1) {
+            penalty += if i <= 4 { 1200 } else { 250 }
+        }
+    }
+    // Tail latency only affects the ten-sample final, not short exploratory samples.
+    if s[0].len() >= 10 {
+        penalty += s[..3].iter().map(|v| (p95(v) - med(v)).max(0)).sum::<i32>() / 4;
+    }
+    base + penalty
+}
+fn extra(cl: &Client, i: usize) -> i32 {
+    (|| -> Result<i32> {
+        let t = Instant::now();
+        let q = if i == 0 || i == 1 || i == 7 {
+            cl.get(EXTRA[i])
+        } else {
+            cl.head(EXTRA[i])
+        };
+        let mut r = q.timeout(ms(3000)).send()?;
+        let code = r.status().as_u16();
+        match i {
+            0 => {
+                ensure!(
+                    code == 200
+                        && r.headers()
+                            .get("content-type")
+                            .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"))
+                );
+                r.read_exact(&mut [0; 16])?
+            }
+            1 => {
+                let mut b = [0; 8];
+                r.read_exact(&mut b)?;
+                ensure!(code == 200 && b == *b"\x89PNG\r\n\x1a\n")
+            }
+            2 | 3 => ensure!((200..400).contains(&code) || code == 404),
+            7 => {
+                let mut b = [0; 512];
+                r.read_exact(&mut b[..3])?;
+                ensure!(code == 200 && &b[..3] == b"fl=")
+            }
+            5 | 6 => ensure!(code == 204),
+            _ => ensure!((200..400).contains(&code)),
+        }
+        Ok(t.elapsed().as_millis() as i32)
+    })()
+    .unwrap_or(-1)
+}
 pub fn measure(name: &str, n: usize, base: i32, step: i32) -> Result<Series> {
     let mut s = Series::default();
-    let cl = client()?;
-    report(
-        base,
-        &format!("{} / Соединение с Cloudflare", short(name)),
-        "",
-    );
-    cloud(&cl);
-    for i in 0..n {
+    let cold = Client::builder()
+        .no_proxy()
+        .user_agent("happy-zapret/2")
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .timeout(ms(5500))
+        .build()?;
+    let cf = client()?;
+    report(base, &format!("{} · проверка сервисов", short(name)), "");
+    let count = if n == 5 { 2 } else { EXTRA.len() };
+    // Keep each host's samples sequential. Independent hosts no longer wait for the slowest one.
+    thread::scope(|scope| -> Result<()> {
+        let mut extras = vec![];
+        for i in 0..count {
+            let c = &cold;
+            extras.push(scope.spawn(move || extra(c, i)))
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for lane in 0..4 {
+            let tx = tx.clone();
+            let cl = &cold;
+            let cf = &cf;
+            scope.spawn(move || {
+                if lane == 3 {
+                    cloud(cf);
+                }
+                for j in 0..n {
+                    if cancelled().is_err() {
+                        break;
+                    }
+                    let value = match lane {
+                        0 => request(cl, "https://www.youtube.com/generate_204", 204, ""),
+                        1 => request(
+                            cl,
+                            "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
+                            200,
+                            "jpeg",
+                        ),
+                        2 => request(
+                            cl,
+                            "https://discord.com/api/v10/gateway",
+                            200,
+                            "wss://gateway.discord.gg",
+                        ),
+                        _ => cloud(cf),
+                    };
+                    if tx.send((lane, value)).is_err() {
+                        break;
+                    }
+                    if j + 1 < n {
+                        thread::sleep(ms(if lane == 3 { 125 } else { 25 }))
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut lanes: [Vec<i32>; 4] = Default::default();
+        for (i, value) in rx {
+            lanes[i].push(value);
+            let j = s[0].len();
+            if lanes.iter().all(|v| v.len() > j) {
+                let (a, b) = (lanes[0][j], lanes[1][j]);
+                s[0].push(if a < 0 || b < 0 { -1 } else { a.max(b) });
+                s[1].push(lanes[2][j]);
+                s[2].push(lanes[3][j]);
+                report(
+                    base + j as i32 * step / n as i32,
+                    &format!(
+                        "{} · {} · {} из {n}",
+                        short(name),
+                        if n == 10 {
+                            "Финал"
+                        } else {
+                            "Проверка"
+                        },
+                        j + 1
+                    ),
+                    &row(name, &s),
+                );
+            }
+        }
         cancelled()?;
-        report(
-            base + i as i32 * step / n as i32,
-            &format!(
-                "{} / YouTube + Discord + Cloudflare   {} из {n}",
-                short(name),
-                i + 1
-            ),
-            &row(name, &s),
-        );
-        thread::scope(|scope| {
-            let cf = scope.spawn(|| cloud(&cl));
-            let pic = scope.spawn(|| {
-                probe(
-                    "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
-                    200,
-                    "jpeg",
-                )
-            });
-            let dc = scope.spawn(|| {
-                probe(
-                    "https://discord.com/api/v10/gateway",
-                    200,
-                    "wss://gateway.discord.gg",
-                )
-            });
-            let y = probe("https://www.youtube.com/generate_204", 204, "");
-            let p = pic.join().unwrap();
-            s[0].push(if p < 0 || y < 0 { -1 } else { p.max(y) });
-            s[1].push(dc.join().unwrap());
-            s[2].push(cf.join().unwrap());
-        });
-        thread::sleep(ms(140));
-    }
+        ensure!(s[0].len() == n, "Неполный замер");
+        for (i, t) in extras.into_iter().enumerate() {
+            s[i + 3].push(t.join().unwrap_or(-1))
+        }
+        Ok(())
+    })?;
     cancelled()?;
     report(
         base + step,
         &format!(
-            "{} · YouTube {} мс · Discord {} мс · Cloudflare {} мс · джиттер {} мс",
+            "{} · YouTube {} мс · Discord {} мс · Cloudflare {} мс · джиттер {} мс · успех {}",
             short(name),
             med(&s[0]),
             med(&s[1]),
             med(&s[2]),
-            delta(&s[2], true)
+            delta(&s[2], true),
+            stability(&s)
         ),
         &row(name, &s),
     );
     Ok(s)
 }
 #[test]
+fn tails() {
+    let mut s = parse("ALT|10|1,1,1,1,1,1,1,1,1,401|1,1,1,1,1,1,1,1,1,1|2,2,2,2,2,2,2,2,2,2");
+    assert_eq!(p95(&s[0]), 401);
+    assert_eq!(score(&s), 106);
+    s[3].push(-1);
+    assert_eq!(score(&s), 1306);
+    assert_eq!(stability(&s), "96.8%");
+    assert_eq!(s, parse(&row("ALT", &s)));
+}
+#[test]
+#[ignore]
+fn speed_lab() -> Result<()> {
+    let p = Profile::load()?;
+    let pid = active(&p.root)?.context("Missing profile")?;
+    ensure!(title(pid).ends_with(&p.alt));
+    let n = env::var("HZ_N")?.parse::<usize>()?;
+    let t = Instant::now();
+    let s = measure(&p.alt, n, 4, 42)?;
+    let elapsed = t.elapsed().as_millis();
+    ensure!(active(&p.root)? == Some(pid));
+    println!(
+        "HZ|{}|{}|{}|{}|{}",
+        VERSION,
+        pid,
+        elapsed,
+        row(&p.alt, &s),
+        score(&s)
+    );
+    Ok(())
+}
+#[test]
 fn ranking() {
     assert_eq!(score(&parse("ALT|3|142,131,89|203,137,151|71,68,70")), 428);
-    let mut s = [vec![150, 160, 170], vec![100; 3], vec![48, 50, 52]];
+    let mut s = parse("ALT|3|150,160,170|100,100,100|48,50,52");
     assert_eq!(score(&s), 366);
     assert_eq!(s, parse(&row("ALT", &s)));
     s[2][1] = -1;
