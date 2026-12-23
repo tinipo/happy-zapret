@@ -1,87 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 use windows_sys::Win32::Graphics::Gdi::*;
-pub struct Art {
-    frames: Vec<Vec<u8>>,
-    ends: Vec<u128>,
-}
-impl Art {
-    pub fn load() -> Self {
-        let mut options = gif::DecodeOptions::new();
-        options.set_color_output(gif::ColorOutput::RGBA);
-        let mut reader = options
-            .read_info(&include_bytes!("../assets/animation.gif")[..])
-            .unwrap();
-        let (w, h) = (reader.width() as usize, reader.height() as usize);
-        let mut src = vec![0u8; w * h];
-        let mut frames = vec![];
-        let mut ends = vec![];
-        let mut total = 0u128;
-        while let Some(f) = reader.read_next_frame().unwrap() {
-            total += if f.delay == 0 {
-                100
-            } else {
-                u128::from(f.delay) * 10
-            };
-            ends.push(total);
-            for (i, c) in f.buffer.chunks_exact(4).enumerate() {
-                let x = f.left as usize + i % f.width as usize;
-                let y = f.top as usize + i / f.width as usize;
-                if c[3] != 0 && x >= 48 {
-                    src[y * w + x] = 255 - c[2]
-                }
-            }
-            for (a, b, r, k) in [(211, 176, 6, 0.60), (106, 88, 4, 0.87)] {
-                let mut out = vec![0u8; a * b];
-                for y in 0..b {
-                    for x in 0..a {
-                        let (mut peak, mut sum, mut count) = (0, 0, 0);
-                        for j in y * h / b..(y + 1) * h / b {
-                            for i in x * w / a..(x + 1) * w / a {
-                                let v = src[j * w + i];
-                                peak = peak.max(v);
-                                sum += v as usize;
-                                count += 1
-                            }
-                        }
-                        out[y * a + x] = (k * peak as f64 + 1.4 * sum as f64 / count as f64) as u8;
-                    }
-                }
-                for y in 0..b {
-                    for x in 0..a {
-                        if out[y * a + x] == 0 {
-                            continue;
-                        }
-                        let mut n = 0;
-                        'rows: for j in y.saturating_sub(r)..=(y + r).min(b - 1) {
-                            for i in x.saturating_sub(r)..=(x + r).min(a - 1) {
-                                if out[j * a + i] > 0 {
-                                    n += 1;
-                                    if n >= 4 {
-                                        break 'rows;
-                                    }
-                                }
-                            }
-                        }
-                        if n < 4 {
-                            out[y * a + x] = 0
-                        }
-                    }
-                }
-                frames.push(out)
-            }
-            if f.dispose == gif::DisposalMethod::Background {
-                src.fill(0)
-            }
-        }
-        Self { frames, ends }
-    }
-    // Frame selection must not depend on paint events or Windows timer frequency.
-    pub fn frame(&self, elapsed: Duration) -> usize {
-        let t = elapsed.as_millis() % self.ends.last().unwrap();
-        self.ends.partition_point(|end| *end <= t)
-    }
-}
+include!("text_art.rs");
 pub struct Canvas {
     dc: HDC,
     bmp: HBITMAP,
@@ -292,12 +212,14 @@ impl Canvas {
             );
         }
     }
-    pub fn girl(&self, art: &Art, x: i32, y: i32, frame: usize, small: bool, width: i32) {
+    pub fn girl(&self, art: &Art, x: i32, y: i32, frame: usize, width: i32) {
         unsafe {
             GdiFlush();
-            let (a, b) = if small { (106, 88) } else { (211, 176) };
-            let f = &art.frames[2 * frame + small as usize];
-            let (ww, hh) = (self.z(width), self.z(width * b / a));
+            let a = width;
+            let b = a * 5 / 6;
+            let idx = SIZES.iter().position(|w| *w == width as usize).unwrap();
+            let f = &art.frames[SIZES.len() * frame + idx];
+            let (ww, hh) = (self.z(a), self.z(b));
             for j in 0..hh {
                 for i in 0..ww {
                     let dst = (self.z(y) + j) * self.width + self.z(x) + i;
@@ -451,7 +373,5 @@ impl Canvas {
         }
     }
 }
-
-include!("custom.rs");
 
 include!("starfield.rs");

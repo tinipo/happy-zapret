@@ -68,6 +68,8 @@ struct App {
     profile: Profile,
     art: Option<Art>,
     art_time: f64,
+    auto_update: bool,
+    auto_pending: bool,
     glass: usize,
     visible: bool,
     toast: bool,
@@ -129,22 +131,15 @@ impl App {
                 );
                 usize::from(n == 0)
             });
-        let mut look = Look::load();
-        let art = if !setup && matches!(look.art, 1 | 3) {
-            None
-        } else {
-            Some(if look.art == 2 && !setup {
-                gif_file(&home().join("custom.gif"))
-                    .map(|x| x.1)
-                    .unwrap_or_else(|_| {
-                        look.art = 0;
-                        Art::load()
-                    })
-            } else {
-                Art::load()
-            })
+        let look = Look::load();
+        let art = match (setup, look.art) {
+            (true, _) | (_, 0) => Some(Art::load()),
+            (_, 2) => Some(Art::mask()),
+            _ => None,
         };
         let mut a = Self {
+            auto_update: read(home().join("auto-update.txt")).trim() == "1",
+            auto_pending: false,
             art_time: 0.,
             look,
             appeared: Instant::now(),
@@ -314,6 +309,13 @@ impl App {
                         c.t(x, y, 13, 14, "+")
                     }
                 }
+                let max_delay = self.data[..3]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
                 for (i, s) in self.data[..3].iter().enumerate() {
                     let x = 26 + 226 * i as i32;
                     c.fill(x, 245, 216, 139, 12);
@@ -379,16 +381,12 @@ impl App {
                         false,
                         0,
                     );
-                    let bars = s.len().max(5);
-                    for j in 0..bars as i32 {
-                        let dx = 65 / bars as i32;
-                        let xx = x + 143 + j * dx;
-                        let v = s.get(j as usize).copied().unwrap_or_default();
-                        let h = if v < 0 {
-                            44
-                        } else {
-                            (v * 44 / if i == 2 { 300 } else { 1200 }).clamp(2, 44)
-                        };
+                    let bars = s.len() as i32;
+                    for (j, &v) in s.iter().enumerate() {
+                        let j = j as i32;
+                        let xx = x + 143 + j * 65 / bars;
+                        let dx = (j + 1) * 65 / bars - j * 65 / bars;
+                        let h = bar_height(v, max_delay);
                         let h = if self.look.motion {
                             (h as f32
                                 * (self.reveal.elapsed().as_secs_f32() * 3.2 - j as f32 * 0.04)
@@ -397,10 +395,12 @@ impl App {
                             h
                         };
                         c.fill(xx, 293, dx - 3, 44, 22);
-                        if j as usize >= s.len() {
-                            continue;
+
+                        if v < 0 {
+                            c.fill(xx, 334, dx - 3, 3, 95)
+                        } else {
+                            c.fill(xx, 337 - h, dx - 3, h, 238)
                         }
-                        c.fill(xx, 337 - h, dx - 3, h, if v < 0 { 63 } else { 238 });
                         c.target(xx, 293, dx, 44, &format!("bar{i}:{v}"))
                     }
                 }
@@ -426,7 +426,15 @@ impl App {
                     .strip_prefix("bar")
                     .and_then(|s| s.split_once(':'))
                     .map(|(i, x)| {
-                        format!("{}  /  {} мс", SERVICES[i.parse::<usize>().unwrap()], x)
+                        format!(
+                            "{}  /  {}",
+                            SERVICES[i.parse::<usize>().unwrap()],
+                            if x == "-1" {
+                                "Ошибка".to_owned()
+                            } else {
+                                format!("{x} мс")
+                            }
+                        )
                     });
                 c.label(
                     26,
@@ -575,7 +583,7 @@ impl App {
                     c.label(27, 139 + i as i32 * 21, 409, 15, t)
                 }
                 if let Some(art) = &self.art {
-                    c.girl(art, 456, 82, self.frame, false, 132);
+                    c.girl(art, 456, 82, self.frame, 132);
                 }
                 for x in [421, 609] {
                     for y in [66, 188] {
@@ -1096,8 +1104,13 @@ pub fn run(mode: &str) -> Result<()> {
                 }
             }
             let main_open = !app.setup && app.visible && IsIconic(h) == 0;
-            if main_open && !was_open && matches!(app.page, Main | Compact) && app.lookup.is_none()
+            if app.auto_update
+                && main_open
+                && !was_open
+                && matches!(app.page, Main | Compact)
+                && app.lookup.is_none()
             {
+                app.auto_pending = true;
                 app.lookup = Some(thread::spawn(latest_app_tag));
             }
             was_open = main_open;
@@ -1189,6 +1202,7 @@ fn toast_lifetime() {
 #[test]
 fn previews() {
     let mut a = App::new(true);
+    a.auto_update = false;
     a.table();
     a.data = parse("ALT13|5|106,88,93,128,96|195,120,183,182,133|68,72,68,67,75|223|112");
     a.alt = "ALT13".into();
@@ -1226,6 +1240,28 @@ fn previews() {
         a.render(&mut c, page);
         assert!(!c.hits.is_empty());
         c.snap(name);
+        if page == Main {
+            for frame in 0..8 {
+                a.frame = frame;
+                a.render(&mut c, page);
+                c.snap(&format!("pursuer{frame}"));
+            }
+            for step in 0..60 {
+                a.look.art = 1;
+                a.art_time = step as f64 / 10.;
+                a.render(&mut c, page);
+                c.snap(&format!("starframe{step}"));
+            }
+            let orig = a.art.take();
+            a.art = Some(Art::mask());
+            a.look.art = 2;
+            a.frame = 0;
+            a.render(&mut c, page);
+            c.snap("mask");
+            a.art = orig;
+            a.frame = 1;
+            a.look.art = 0;
+        }
         if matches!(page, Main | Compact | Toast | Settings) {
             a.look.art = 1;
             a.art_time = 0.45;
@@ -1270,5 +1306,48 @@ fn stars_inside_corners() {
         a.art_time = i as f64 / 10.;
         a.main_art(&mut c);
         assert!(c.inside(424, 77, 688, 218));
+    }
+}
+
+fn bar_height(v: i32, max: i32) -> i32 {
+    if v <= 0 {
+        0
+    } else {
+        ((v * 44 + max / 2) / max.max(1)).clamp(1, 44)
+    }
+}
+#[test]
+fn shared_scale() {
+    let mut a = App::new(true);
+    let mut c = Canvas::new(720, 610);
+    for n in [0, 3, 5, 10] {
+        for series in &mut a.data[..3] {
+            *series = vec![120; n]
+        }
+        a.render(&mut c, Main);
+        assert_eq!(
+            c.hits
+                .iter()
+                .filter(|(_, key)| key.starts_with("bar"))
+                .count(),
+            3 * n
+        );
+    }
+    assert_eq!(bar_height(200, 500), 18);
+    assert_eq!(bar_height(120, 120), 44);
+    assert_eq!(bar_height(-1, 500), 0);
+}
+
+#[test]
+fn no_auto_update_when_disabled_or_hidden() {
+    let mut a = App::new(false);
+    for (enabled, visible) in [(false, true), (true, false)] {
+        a.auto_pending = true;
+        a.auto_update = enabled;
+        a.visible = visible;
+        a.release = Some("v99.1".into());
+        a.poll();
+        assert!(a.work.is_none());
+        assert!(!a.auto_pending);
     }
 }

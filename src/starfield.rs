@@ -12,30 +12,16 @@ fn glyph(ch: u8) -> [u8; 7] {
         _ => [0; 7],
     }
 }
-const FLARE: &[&[u8]] = &[
-    b"      .      ",
-    b"      :      ",
-    b"      |      ",
-    b"     .+.     ",
-    b"    .:*:.    ",
-    b"  .:+*#*+:.  ",
-    b".--+*#@#*+--.",
-    b"  .:+*#*+:.  ",
-    b"    .:*:.    ",
-    b"     .+.     ",
-    b"      |      ",
-    b"      :      ",
-    b"      .      ",
-];
-const SPARK: &[&[u8]] = &[
-    b"   .   ", b"   |   ", b"  .+.  ", b".-+*+-.", b"  .+.  ", b"   |   ", b"   .   ",
-];
-const GLINT: &[&[u8]] = &[b" . ", b"-+-", b" . "];
+const STARS: &str = include_str!("../assets/stars.txt");
 impl Canvas {
     pub fn starfield(&self, x: i32, y: i32, width: i32, t: f64) {
         // Keep the projection clipped to the art slot, independent of the window DPI.
         let (x, y, w, h) = (self.z(x), self.z(y), self.z(width), self.z(width * 5 / 6));
         let scale = w as f64 / 211.;
+        let mut lines = STARS.lines();
+        let cells: [&[u8]; 23] = std::array::from_fn(|_| lines.next().unwrap().as_bytes());
+        let (flare, rest) = cells.split_at(13);
+        let (spark, glint) = rest.split_at(7);
         let mut seed = 74191u32;
         let mut random = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -121,7 +107,7 @@ impl Canvas {
             let size = 0.64 + 0.43 * depth;
             let near = ((depth - 0.58) / 0.28).clamp(0., 1.);
             let far = ((0.45 - depth) / 0.32).clamp(0., 1.);
-            for (sprite, opacity) in [(GLINT, far), (SPARK, 1. - far - near), (FLARE, near)] {
+            for (sprite, opacity) in [(glint, far), (spark, 1. - far - near), (flare, near)] {
                 if opacity <= 0. {
                     continue;
                 }
@@ -154,10 +140,6 @@ impl Canvas {
 #[test]
 fn starfield_preview() {
     let mut c = Canvas::new(211, 176);
-    let mut file = fs::File::create("target/ascii-stars.gif").unwrap();
-    let palette: Vec<u8> = (0..=255u8).flat_map(|x| [x, x, x]).collect();
-    let mut enc = gif::Encoder::new(&mut file, c.width as u16, c.height as u16, &palette).unwrap();
-    enc.set_repeat(gif::Repeat::Infinite).unwrap();
     let mut previous = Vec::new();
     for i in 0..80 {
         c.start();
@@ -166,12 +148,6 @@ fn starfield_preview() {
         let frame: Vec<u8> = pixels.iter().map(|p| (p & 255).max(17) as u8).collect();
         assert_ne!(previous, frame);
         assert!(frame.iter().filter(|x| **x > 100).count() > 60);
-        let mut f = gif::Frame::default();
-        f.width = c.width as u16;
-        f.height = c.height as u16;
-        f.delay = 10;
-        f.buffer = std::borrow::Cow::Borrowed(&frame);
-        enc.write_frame(&f).unwrap();
         previous = frame;
     }
 }

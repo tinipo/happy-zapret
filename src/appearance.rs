@@ -46,15 +46,6 @@ impl Look {
         )
     }
 }
-fn gif_file(path: &Path) -> Result<(Vec<u8>, Art)> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    fs::File::open(path)?
-        .take(12 * 1024 * 1024 + 1)
-        .read_to_end(&mut b)?;
-    let art = Art::custom(&b)?;
-    Ok((b, art))
-}
 impl App {
     fn home_page(&self) -> Page {
         if self.look.compact {
@@ -74,7 +65,7 @@ impl App {
         match self.look.art {
             0 | 2 => {
                 if let Some(art) = &self.art {
-                    c.girl(art, x, y, self.frame, width <= 106, width)
+                    c.girl(art, x, y, self.frame, width)
                 }
             }
             1 => c.starfield(
@@ -193,31 +184,36 @@ impl App {
         c.fill(24, 313, 592, 1, 75);
         c.t(26, 333, 270, 14, "АНИМАЦИЯ");
         for (i, (text, id)) in [
-            ("Оригинал", "art0"),
-            ("ASCII ✦", "art1"),
-            ("Моя GIF", "art2"),
+            ("Pursuer", "art0"),
+            ("Звёзды", "art1"),
+            ("Маска", "art2"),
             ("Скрыть", "art3"),
         ]
         .iter()
         .enumerate()
         {
             c.button(
-                24 + 119 * i as i32,
+                24 + 150 * i as i32,
                 365,
-                111,
+                141,
                 36,
                 text,
                 id,
                 if self.look.art == i { 1 } else { 0 },
             )
         }
-        c.button(500, 365, 115, 36, "Загрузить…", "gif", 0);
-        c.label(
-            25,
-            410,
-            590,
-            14,
-            "GIF до 12 МБ и 300 кадров. Копия хранится только на этом компьютере.",
+        c.button(
+            24,
+            412,
+            591,
+            34,
+            if self.auto_update {
+                "[×]  Автообновление при открытии окна"
+            } else {
+                "[ ]  Автообновление при открытии окна"
+            },
+            "auto_update",
+            0,
         );
         c.button(
             24,
@@ -301,7 +297,7 @@ impl App {
             0,
         );
     }
-    fn style_action(&mut self, h: HWND, id: &str) -> Result<()> {
+    fn style_action(&mut self, id: &str) -> Result<()> {
         match id {
             "settings" => {
                 self.page = Settings;
@@ -345,22 +341,19 @@ impl App {
                 self.look.art = 3;
                 self.art = None;
             }
-            "gif" | "art2" => {
-                let dest = home().join("custom.gif");
-                let path = if id == "gif" || !dest.exists() {
-                    let Some(p) = filepicker(h, true) else {
-                        return Ok(());
-                    };
-                    p
-                } else {
-                    dest.clone()
-                };
-                let (bytes, art) = gif_file(&path)?;
-                if path != dest {
-                    atomic(dest, bytes)?;
-                }
-                self.art = Some(art);
+            "art2" => {
+                self.art = Some(Art::mask());
                 self.look.art = 2;
+            }
+            "auto_update" => {
+                let enabled = !self.auto_update;
+                atomic(
+                    home().join("auto-update.txt"),
+                    if enabled { "1" } else { "0" },
+                )?;
+                self.auto_update = enabled;
+                self.auto_pending = false;
+                return Ok(());
             }
             _ => return Ok(()),
         }

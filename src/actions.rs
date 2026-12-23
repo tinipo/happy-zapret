@@ -21,15 +21,11 @@ fn open(url: impl AsRef<std::ffi::OsStr>) {
         );
     }
 }
-fn filepicker(h: HWND, gif: bool) -> Option<P> {
+fn filepicker(h: HWND) -> Option<P> {
     unsafe {
         let mut b = [0u16; 4096];
         let mut d = OPENFILENAMEW::default();
-        let filter = if gif {
-            w("GIF\0*.gif\0")
-        } else {
-            w("Установщик\0*.exe\0")
-        };
+        let filter = w("Установщик\0*.exe\0");
         d.lStructSize = size_of_val(&d) as _;
         d.hwndOwner = h;
         d.lpstrFilter = filter.as_ptr();
@@ -192,6 +188,7 @@ impl App {
                     }
                 }
                 _ => {
+                    self.auto_pending = false;
                     if self.page == Updates && self.work.is_none() {
                         self.status = "Нет связи или доступа к релизам GitHub".into();
                     }
@@ -200,6 +197,20 @@ impl App {
                         "Не удалось проверить версию happy zapret на GitHub",
                     );
                 }
+            }
+        }
+        if self.auto_pending && self.lookup.is_none() {
+            self.auto_pending = false;
+            if self.auto_update
+                && self.release.is_some()
+                && self.visible
+                && matches!(self.page, Main | Compact)
+                && self.work.is_none()
+                && self.probing.is_none()
+                && pause_state() == 0
+            {
+                self.page = Updates;
+                self.launch("self");
             }
         }
         if self.work.is_some() {
@@ -350,7 +361,7 @@ impl App {
             "later" => self.release = None,
             "settings" | "sample" | "bg0" | "bg1" | "bg2" | "defaults" | "opacity+"
             | "opacity-" | "blur" | "motion" | "compact" | "expand" | "art0" | "art1" | "art2"
-            | "art3" | "gif" => self.style_action(h, id)?,
+            | "art3" | "auto_update" => self.style_action(id)?,
             "glass" => {
                 self.glass = (self.glass + 1) % 3;
                 atomic(home().join("glass.txt"), self.glass.to_string())?
@@ -437,7 +448,7 @@ impl App {
                 self.hash = hash
             }
             "local" => {
-                if let Some(p) = filepicker(h, false) {
+                if let Some(p) = filepicker(h) {
                     launch_update(&p, &self.hash)?
                 }
             }
