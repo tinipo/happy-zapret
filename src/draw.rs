@@ -453,3 +453,5 @@ impl Canvas {
 }
 
 include!("custom.rs");
+
+include!("starfield.rs");

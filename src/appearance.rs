@@ -71,33 +71,18 @@ impl App {
         }
     }
     fn art_at(&self, c: &mut Canvas, x: i32, y: i32, width: i32) {
-        let t = if self.look.motion {
-            self.tick as f64 / 8.0
-        } else {
-            0.0
-        };
         match self.look.art {
-            0 | 2 => c.girl(&self.art, x, y, self.frame, width <= 106, width),
-            1 => {
-                for i in 0..7 {
-                    let a = t * 0.55 + i as f64 * std::f64::consts::TAU / 7.;
-                    let fx = x + width / 2 + (a.cos() * width as f64 * 0.38) as i32;
-                    let fy = y + width * 5 / 12 + ((a * 2.).sin() * width as f64 * 0.25) as i32;
-                    let n = (width / 13) + (a.sin() * 4.) as i32;
-                    c.text(
-                        fx - 12,
-                        fy - n / 2,
-                        24,
-                        n.max(9),
-                        if i % 3 == 0 { "✦" } else { "+" },
-                        220,
-                        true,
-                        false,
-                        1,
-                    );
+            0 | 2 => {
+                if let Some(art) = &self.art {
+                    c.girl(art, x, y, self.frame, width <= 106, width)
                 }
-                c.icon(x + width * 3 / 8, y + width * 7 / 24, width / 4);
             }
+            1 => c.starfield(
+                x,
+                y,
+                width,
+                if self.look.motion { self.art_time } else { 0.0 },
+            ),
             _ => {}
         }
     }
@@ -209,7 +194,7 @@ impl App {
         c.t(26, 333, 270, 14, "АНИМАЦИЯ");
         for (i, (text, id)) in [
             ("Оригинал", "art0"),
-            ("Звёзды", "art1"),
+            ("ASCII ✦", "art1"),
             ("Моя GIF", "art2"),
             ("Скрыть", "art3"),
         ]
@@ -332,7 +317,7 @@ impl App {
             "bg0" | "bg1" | "bg2" | "defaults" => {
                 self.glass = if id == "defaults" {
                     self.look = Look::default();
-                    self.art = Art::load();
+                    self.art = Some(Art::load());
                     0
                 } else {
                     id[2..].parse()?
@@ -349,11 +334,17 @@ impl App {
                 self.page = Main
             }
             "art0" => {
-                self.art = Art::load();
+                self.art = Some(Art::load());
                 self.look.art = 0;
             }
-            "art1" => self.look.art = 1,
-            "art3" => self.look.art = 3,
+            "art1" => {
+                self.look.art = 1;
+                self.art = None;
+            }
+            "art3" => {
+                self.look.art = 3;
+                self.art = None;
+            }
             "gif" | "art2" => {
                 let dest = home().join("custom.gif");
                 let path = if id == "gif" || !dest.exists() {
@@ -368,7 +359,7 @@ impl App {
                 if path != dest {
                     atomic(dest, bytes)?;
                 }
-                self.art = art;
+                self.art = Some(art);
                 self.look.art = 2;
             }
             _ => return Ok(()),

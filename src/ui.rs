@@ -66,7 +66,8 @@ struct App {
     setup: bool,
     page: Page,
     profile: Profile,
-    art: Art,
+    art: Option<Art>,
+    art_time: f64,
     glass: usize,
     visible: bool,
     toast: bool,
@@ -129,17 +130,22 @@ impl App {
                 usize::from(n == 0)
             });
         let mut look = Look::load();
-        let art = if look.art == 2 && !setup {
-            gif_file(&home().join("custom.gif"))
-                .map(|x| x.1)
-                .unwrap_or_else(|_| {
-                    look.art = 0;
-                    Art::load()
-                })
+        let art = if !setup && matches!(look.art, 1 | 3) {
+            None
         } else {
-            Art::load()
+            Some(if look.art == 2 && !setup {
+                gif_file(&home().join("custom.gif"))
+                    .map(|x| x.1)
+                    .unwrap_or_else(|_| {
+                        look.art = 0;
+                        Art::load()
+                    })
+            } else {
+                Art::load()
+            })
         };
         let mut a = Self {
+            art_time: 0.,
             look,
             appeared: Instant::now(),
             reveal: Instant::now(),
@@ -565,7 +571,9 @@ impl App {
                 for (i, t) in lines.iter().enumerate() {
                     c.label(27, 139 + i as i32 * 21, 409, 15, t)
                 }
-                c.girl(&self.art, 435, 62, self.frame, false, 171);
+                if let Some(art) = &self.art {
+                    c.girl(art, 435, 62, self.frame, false, 171);
+                }
                 for x in [421, 609] {
                     for y in [66, 188] {
                         c.t(x, y, 14, 14, "+")
@@ -1096,8 +1104,11 @@ pub fn run(mode: &str) -> Result<()> {
                 app.lookup = Some(thread::spawn(latest_app_tag));
             }
             was_open = main_open;
+            app.art_time = animation_start.elapsed().as_secs_f64();
             app.frame = if app.look.motion {
-                app.art.frame(animation_start.elapsed())
+                app.art
+                    .as_ref()
+                    .map_or(0, |art| art.frame(animation_start.elapsed()))
             } else {
                 0
             };
@@ -1188,6 +1199,7 @@ fn previews() {
         a.alt = name.clone();
         a.data = data.clone();
     }
+    a.look = Look::default();
     a.when = clock();
     a.frame = 1;
     a.reveal = Instant::now() - ms(800);
@@ -1217,6 +1229,13 @@ fn previews() {
         a.render(&mut c, page);
         assert!(!c.hits.is_empty());
         c.snap(name);
+        if matches!(page, Main | Compact | Toast | Settings) {
+            a.look.art = 1;
+            a.art_time = 0.45;
+            a.render(&mut c, page);
+            c.snap(&format!("stars-{name}"));
+            a.look.art = 0;
+        }
         if page == Main {
             a.release = Some("v2.3".into());
             a.render(&mut c, page);
