@@ -373,10 +373,22 @@ pub fn cleanup(p: &Profile) -> Result<()> {
     report(100, &format!("В корзину перемещено сборок — {count}"), "");
     Ok(())
 }
+fn running_task(name: &str) -> Result<IRegisteredTask> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let z = VARIANT::default();
+        svc.Connect(&z, &z, &z, &z)?;
+        Ok(svc
+            .GetFolder(&BSTR::from("\\"))?
+            .GetTask(&BSTR::from(name))?)
+    }
+}
 pub fn dispatch(job: &str) -> Result<()> {
     let p = vault().join("result.txt");
     let before = fs::metadata(&p).and_then(|x| x.modified()).ok();
     atomic(home().join("mode.txt"), job)?;
+    let mut scheduled = None;
     let child = if matches!(job, "check" | "scan" | "compare") || job.starts_with("ALT") {
         let name = task(if job == "check" { "check" } else { "scan" }, &sid()?);
         ensure!(
@@ -386,6 +398,7 @@ pub fn dispatch(job: &str) -> Result<()> {
                 .success(),
             "Проверьте задачи Windows"
         );
+        scheduled = running_task(&name).ok();
         None
     } else {
         let a = job
@@ -398,6 +411,8 @@ pub fn dispatch(job: &str) -> Result<()> {
     };
     let t = Instant::now();
     let mut last = String::new();
+    let mut changed = t;
+    let mut stopped = false;
     loop {
         thread::sleep(ms(160));
         if fs::metadata(&p).and_then(|x| x.modified()).ok() != before {
@@ -414,7 +429,21 @@ pub fn dispatch(job: &str) -> Result<()> {
                     }
                     return Ok(());
                 }
+                changed = Instant::now();
+                stopped = false;
                 last = s
+            }
+        }
+        // If a task exits without publishing a final result, never leave a stale progress window.
+        if changed.elapsed() > ms(if last.is_empty() { 5000 } else { 2000 }) {
+            if let Some(task) = &scheduled {
+                let done = unsafe { task.State() }
+                    .is_ok_and(|s| s == TASK_STATE_READY || s == TASK_STATE_DISABLED);
+                if stopped && done {
+                    bail!("Задача завершилась без результата · проверьте журнал")
+                }
+                stopped = done;
+                changed = Instant::now();
             }
         }
         if child.as_ref().is_some_and(|h| h.is_finished()) {
@@ -431,6 +460,25 @@ pub fn dispatch(job: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn locked_result() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = env::temp_dir().join(format!("happy-lock-{}.txt", stamp()));
+        fs::write(&path, "46")?;
+        let blocker = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)?;
+        let unlock = thread::spawn(move || {
+            thread::sleep(ms(120));
+            drop(blocker)
+        });
+        atomic(path.clone(), "100")?;
+        unlock.join().unwrap();
+        assert_eq!(read(&path), "100");
+        fs::remove_file(path)?;
+        Ok(())
+    }
     #[test]
     fn local_import() -> Result<()> {
         let d = env::temp_dir().join(format!("happy-test-{}", stamp()));

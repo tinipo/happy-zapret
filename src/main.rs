@@ -89,8 +89,20 @@ fn atomic(p: P, s: impl AsRef<[u8]>) -> Result<()> {
     let mut out = fs::File::create_new(&f)?;
     out.write_all(s.as_ref())?;
     drop(out);
-    fs::rename(f, p)?;
-    Ok(())
+    // A reader without FILE_SHARE_DELETE can transiently block replacement on Windows.
+    for delay in [10, 20, 40, 80, 160, 320, 640, 0] {
+        match fs::rename(&f, &p) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && delay != 0 => {
+                thread::sleep(ms(delay))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&f);
+                return Err(e.into());
+            }
+        }
+    }
+    unreachable!()
 }
 fn log(p: P, s: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -232,7 +244,12 @@ fn report(n: i32, msg: &str, row: &str) {
     let out = format!("{n}\n{msg}\n{row}\n{}", clock());
     if *FIXED {
         log(vault().join("service.log"), &msg);
-        let _ = atomic(vault().join("result.txt"), out);
+        if let Err(err) = atomic(vault().join("result.txt"), out) {
+            log(
+                vault().join("service.log"),
+                &format!("Ошибка записи результата: {err}"),
+            );
+        }
     } else {
         log(home().join("watch.log"), &msg);
         *STATUS.lock().unwrap() = out;
