@@ -253,7 +253,7 @@ impl App {
                     c.fill(433, 82, 243, 133, 18);
                     c.fill(433, 82, 243, 1, 145);
                     c.text(448, 95, 190, 13, "ОБНОВЛЕНИЕ", 198, true, false, 0);
-                    c.button(636, 84, 38, 34, "╳", "later", 2);
+                    c.button(636, 84, 38, 34, "↗", "releases", 2);
                     c.text(
                         448,
                         122,
@@ -265,7 +265,20 @@ impl App {
                         true,
                         0,
                     );
-                    c.button(448, 160, 213, 38, "Посмотреть релиз ↗", "releases", 1);
+                    c.button(
+                        448,
+                        160,
+                        133,
+                        38,
+                        if busy {
+                            "Проверка…"
+                        } else {
+                            "Обновить"
+                        },
+                        if busy { "" } else { "self" },
+                        1,
+                    );
+                    c.button(584, 160, 79, 38, "Позже", "later", 2);
                 } else {
                     c.girl(&self.art, 453, 63, self.frame, false, 211);
                 }
@@ -585,7 +598,16 @@ impl App {
                 c.fill(24, 55, 532, 1, 80);
                 c.t(24, 72, 475, 19, &format!("happy zapret   /   v{VERSION}"));
                 c.label(24, 108, 532, 14, &self.status);
-                c.button(24, 166, 256, 40, "Проверить версию", "self", 1);
+                if busy {
+                    prog(c, 24, 144, 532, n);
+                    c.button(24, 166, 256, 40, "Обновляю…", "", 1)
+                } else if let Some(tag) = &self.release {
+                    c.button(24, 166, 256, 40, &format!("Обновить до {tag}"), "self", 1)
+                } else if self.lookup.is_some() {
+                    c.button(24, 166, 256, 40, "Проверяю…", "", 1)
+                } else {
+                    c.button(24, 166, 256, 40, "Проверить версию", "lookup", 1)
+                }
                 c.button(292, 166, 264, 40, "Релизы на GitHub ↗", "releases", 0);
                 c.t(24, 226, 525, 13, "SHA-256  /  для установки из файла");
                 c.button(
@@ -863,7 +885,10 @@ pub fn run(mode: &str) -> Result<()> {
             app.progress = 0;
         }
         if !setup && start.is_none() {
-            if mode == "/trayscan" {
+            if mode == "/updated" {
+                app.status = format!("happy zapret обновлён до v{VERSION}");
+                app.progress = 100;
+            } else if mode == "/trayscan" {
                 app.act(h, "scan")?;
             } else if mode != "/trayopen" || app.when.is_empty() {
                 app.launch("check")
@@ -1079,7 +1104,7 @@ fn previews() {
         a.progress = if page == Setup { 0 } else { 100 };
         a.status = match page {
             Setup => "Активный профиль продолжит работать.".into(),
-            Updates => "Проверка последнего релиза на GitHub.".into(),
+            Updates => "Проверить наличие новой версии на GitHub".into(),
             _ => format!("{} · {}", a.alt, grade(&a.data)),
         };
         let (x, y) = page.size();
@@ -1088,10 +1113,14 @@ fn previews() {
         assert!(!c.hits.is_empty());
         c.snap(name);
         if page == Main {
-            a.release = Some("v2.2".into());
+            a.release = Some("v2.3".into());
             a.render(&mut c, page);
             c.snap("notice");
+            assert_eq!(c.hits.iter().filter(|x| x.1 == "self").count(), 1);
             assert_eq!(c.hits.iter().filter(|x| x.1 == "later").count(), 1);
+            let mut u = Canvas::new(Updates.size().0, Updates.size().1);
+            a.render(&mut u, Updates);
+            assert!(u.hits.iter().any(|x| x.1 == "self"));
             a.release = None;
         }
     }
@@ -1105,6 +1134,6 @@ fn live() -> Result<()> {
     let pid = active(&p.root)?.context("Нет процесса")?;
     println!("title {}", title(pid));
     println!("{:?}", measure(&p.alt, 5, 0, 85)?);
-    println!("{:?} {:?} {:?}", latest(), tg_release(), check_app());
+    println!("{:?} {:?} {:?}", latest(), tg_release(), latest_app_tag());
     Ok(())
 }

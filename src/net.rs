@@ -351,97 +351,244 @@ pub fn available(tag: &str) -> Option<String> {
     (stable_tag(tag) && newer(&tag[1..], VERSION)).then(|| tag.to_string())
 }
 const GH: &str = r"GitHub CLI\gh.exe";
-fn app_release() -> Result<(String, Option<Value>, bool)> {
-    // Public releases do not require a Git client, token, or login.
-    let public = get(
-        "https://api.github.com/repos/tinipo/happy-zapret/releases/latest",
-        4500,
-    )
-    .and_then(|r| Ok(r.json::<Value>()?));
-    let (r, public) = match public {
-        Ok(r) => (r, true),
-        Err(_) => match tool(
-            GH,
-            &[
-                "api",
-                "--hostname",
-                "github.com",
-                "repos/tinipo/happy-zapret/releases/latest",
-            ],
-        ) {
-            Ok(json) => (serde_json::from_str(&json)?, false),
-            Err(_) => {
-                let tags = tool(
-                    r"Git\cmd\git.exe",
-                    &[
-                        "ls-remote",
-                        "--tags",
-                        "--refs",
-                        "https://github.com/tinipo/happy-zapret.git",
-                    ],
-                )
-                .context("Нет связи или доступа к приватному репозиторию")?;
-                let tag = tags
-                    .lines()
-                    .filter_map(|s| s.split_once("refs/tags/").map(|x| x.1))
-                    .filter(|t| stable_tag(t))
-                    .max_by_key(|s| ver(&s[1..]))
-                    .context("Нет версий")?;
-                return Ok((tag.into(), None, false));
+const APP_API: &str = "https://api.github.com/repos/tinipo/happy-zapret/releases";
+const SETUP: &str = "happy-zapret-setup.exe";
+enum Source {
+    Public,
+    Cli,
+    Git,
+}
+
+// Ask the configured Git helper only for this repository. Never persist or log its output.
+fn private_get(path: &str, accept: &str) -> Result<reqwest::blocking::Response> {
+    use std::process::Stdio;
+    let mut git = hidden(known(&FOLDERID_ProgramFiles).join(r"Git\cmd\git.exe"))
+        .current_dir(vault())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .args(["credential", "fill"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    git.stdin
+        .take()
+        .context("Git")?
+        .write_all(b"protocol=https\nhost=github.com\npath=tinipo/happy-zapret.git\n\n")?;
+    let out = git.wait_with_output()?;
+    ensure!(out.status.success(), "Нет доступа к GitHub");
+    let token = std::str::from_utf8(&out.stdout)?
+        .lines()
+        .find_map(|s| s.strip_prefix("password="))
+        .context("Нет доступа к GitHub")?;
+    // Follow the signed asset redirect separately without sending authentication to the CDN.
+    let response = reqwest::blocking::Client::builder()
+        .user_agent("happy-zapret/2")
+        .no_proxy()
+        .timeout(ms(10000))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .get(format!("{APP_API}/{path}"))
+        .bearer_auth(token)
+        .header("Accept", accept)
+        .send()?
+        .error_for_status()?;
+    if response.status().is_redirection() {
+        let url = response
+            .headers()
+            .get("location")
+            .context("Нет адреса скачивания")?
+            .to_str()?;
+        return get(url, 90000).map_err(|_| anyhow::anyhow!("Ошибка скачивания с GitHub"));
+    }
+    Ok(response)
+}
+fn app_release() -> Result<(String, Value, Source)> {
+    let (r, source) = match get(&format!("{APP_API}/latest"), 4500) {
+        Ok(r) => (r.json::<Value>()?, Source::Public),
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            match tool(
+                GH,
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "repos/tinipo/happy-zapret/releases/latest",
+                ],
+            ) {
+                Ok(json) => (serde_json::from_str(&json)?, Source::Cli),
+                Err(_) => (
+                    private_get("latest", "application/vnd.github+json")
+                        .context("Нет доступа к приватному репозиторию")?
+                        .json()?,
+                    Source::Git,
+                ),
             }
-        },
+        }
+        Err(_) => bail!("Не удалось связаться с GitHub"),
     };
     let tag = r["tag_name"].as_str().context("Нет версии")?;
     ensure!(
-        stable_tag(tag) && r["draft"] != true && r["prerelease"] != true,
+        stable_tag(tag) && r["draft"] == false && r["prerelease"] == false,
         "Нет стабильной версии"
     );
-    Ok((tag.into(), Some(r), public))
+    Ok((tag.into(), r, source))
 }
 pub fn latest_app_tag() -> Result<String> {
     Ok(app_release()?.0)
 }
-pub fn check_app() -> Result<String> {
-    let (tag, r, public) = app_release()?;
-    if available(&tag).is_none() {
-        return Ok("Установлена актуальная версия".into());
-    }
-    let Some(r) = r else {
-        return Ok(format!("Доступна {tag} · откройте релизы GitHub"));
-    };
-    let file = "happy-zapret-setup.exe";
-    let hash = r["assets"]
+
+fn download_app(tag: &str, r: &Value, source: Source, d: &Path) -> Result<String> {
+    let asset = r["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"] == file))
-        .and_then(|x| x["digest"].as_str())
-        .and_then(|x| x.strip_prefix("sha256:"))
+        .and_then(|a| a.iter().find(|x| x["name"] == SETUP))
+        .context("Нет установщика")?;
+    let hash = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
         .context("Нет SHA-256")?;
-    if ask(&format!("Скачать {tag} с GitHub?")) {
-        let d = env::temp_dir().join(format!("happy-{}", stamp()));
-        fs::create_dir(&d)?;
-        if public {
-            let url =
-                format!("https://github.com/tinipo/happy-zapret/releases/download/{tag}/{file}");
-            atomic(d.join(file), fetch(&url, hash)?)?;
-        } else {
+    let p = d.join(SETUP);
+    match source {
+        Source::Public => atomic(
+            p.clone(),
+            fetch(
+                &format!("https://github.com/tinipo/happy-zapret/releases/download/{tag}/{SETUP}"),
+                hash,
+            )?,
+        )?,
+        Source::Cli => {
             tool(
                 GH,
                 &[
                     "release",
                     "download",
-                    &tag,
+                    tag,
                     "--repo",
                     "github.com/tinipo/happy-zapret",
                     "--pattern",
-                    file,
+                    SETUP,
                     "--dir",
                     d.to_str().context("Путь")?,
                 ],
             )?;
         }
-        launch_update(&d.join(file), hash)?;
+        Source::Git => {
+            let id = asset["id"].as_u64().context("Нет номера файла")?;
+            let data = private_get(&format!("assets/{id}"), "application/octet-stream")?
+                .bytes()
+                .context("Не удалось скачать установщик")?;
+            atomic(p.clone(), data)?;
+        }
     }
-    Ok(format!("Доступна {tag}"))
+    report(70, "Проверяю SHA-256 и версию…", "");
+    verify(&fs::read(&p)?, hash)?;
+    ensure!(
+        happy_file(&p) && ver(&filever(&p)) == ver(&tag[1..]),
+        "Версия файла не соответствует релизу"
+    );
+    Ok(hash.into())
+}
+pub fn update_app(expected: &str) -> Result<()> {
+    report(10, "Проверяю релиз…", "");
+    let (tag, r, source) = app_release()?;
+    ensure!(
+        tag == expected && available(&tag).is_some(),
+        "Релиз изменился. Проверьте версию снова."
+    );
+    report(30, &format!("Скачиваю happy zapret {tag}…"), "");
+    let d = env::temp_dir().join(format!("happy-{}", stamp()));
+    fs::create_dir(&d)?;
+    let result = (|| -> Result<()> {
+        let hash = download_app(&tag, &r, source, &d)?;
+        report(
+            85,
+            "Установка и перезапуск · подтвердите запрос Windows",
+            "",
+        );
+        let status = hidden(d.join(SETUP))
+            .current_dir(vault())
+            .args(["/apply-update", &hash])
+            .status()?;
+        ensure!(status.success(), "Обновление отменено или не завершено");
+        Ok(())
+    })();
+    let _ = fs::remove_file(d.join(SETUP));
+    let _ = fs::remove_dir(d);
+    result
+}
+
+// The installed UI is closed by setup. This unelevated process survives to restart it.
+pub fn apply_update(hash: &str) -> Result<()> {
+    let file = env::current_exe()?;
+    verify(&fs::read(&file)?, hash)?;
+    ensure!(
+        read(vault().join("ready")).trim() == sid()? && newer(VERSION, &filever(&exe())),
+        "Нет подходящей установки для обновления"
+    );
+    elevate(&file, "/setup /keep")?;
+    verify(&fs::read(exe())?, hash)?;
+    let stage = file
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("happy-"))
+        .and_then(|s| s.parse::<u128>().ok())
+        .unwrap_or_default();
+    Command::new(exe())
+        .arg("/updated")
+        .arg(stage.to_string())
+        .current_dir(vault())
+        .spawn()?;
+    Ok(())
+}
+// Only remove our own verified installer from the matching staging directory.
+pub fn clear_stage(arg: &str) {
+    let Some(id) = arg.parse::<u128>().ok().filter(|n| *n > 0) else {
+        return;
+    };
+    let d = env::temp_dir().join(format!("happy-{id}"));
+    let p = d.join(SETUP);
+    if safe(&p).is_err() || !same(&env::current_exe().unwrap_or_default(), &exe()) {
+        return;
+    }
+    let (Ok(a), Ok(b)) = (fs::read(&p), fs::read(exe())) else {
+        return;
+    };
+    if a != b {
+        return;
+    }
+    for _ in 0..10 {
+        if fs::remove_file(&p).is_ok() {
+            let _ = fs::remove_dir(&d);
+            break;
+        }
+        thread::sleep(ms(100));
+    }
+}
+#[test]
+fn update_guards() {
+    assert!(available("v2.2").is_none());
+    assert!(available(&format!("v{VERSION}")).is_none());
+    assert!(available("v2.3/../setup").is_none());
+    assert!(apply_update("bad digest").is_err());
+    let r = serde_json::json!({"assets":[{"name":SETUP}]});
+    assert!(download_app("v2.3", &r, Source::Public, Path::new(".")).is_err());
+}
+#[test]
+#[ignore]
+fn app_asset_live() -> Result<()> {
+    let (tag, r, source) = app_release()?;
+    let d = env::temp_dir().join(format!("happy-test-{}", stamp()));
+    fs::create_dir(&d)?;
+    let result = download_app(&tag, &r, source, &d);
+    let _ = fs::remove_file(d.join(SETUP));
+    let _ = fs::remove_dir(d);
+    println!("Verified {tag} {}", result?);
+    Ok(())
 }
 #[test]
 fn stable_versions() {

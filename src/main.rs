@@ -501,6 +501,9 @@ fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("");
     let arg = args.get(2).map(String::as_str).unwrap_or("");
+    if mode == "/apply-update" {
+        return apply_update(arg);
+    }
     if mode == "/setup" || mode == "/fixed" {
         ensure!(
             unsafe { IsUserAnAdmin() } != 0,
@@ -548,6 +551,10 @@ fn run() -> Result<()> {
         };
     }
     fs::create_dir_all(home())?;
+    if mode == "/updated" {
+        let stage = arg.to_owned();
+        thread::spawn(move || clear_stage(&stage));
+    }
     ui::run(mode)
 }
 

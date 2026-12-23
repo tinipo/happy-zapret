@@ -111,13 +111,10 @@ impl App {
         };
         let job = job.to_string();
         let root = self.profile.root.clone();
+        let expected = self.release.clone();
         self.work = Some(thread::spawn(move || match job.as_str() {
             "install" => wizard(&src, auto, tg),
-            "self" => {
-                let s = check_app()?;
-                report(100, &s, "");
-                Ok(())
-            }
+            "self" => update_app(&expected.context("Проверьте версию")?),
             "clean" => dispatch("clean"),
             _ => {
                 let proxy = thread::spawn(test_proxy);
@@ -154,12 +151,24 @@ impl App {
                         home().join("watch.log"),
                         &format!("Версия happy zapret на GitHub · {tag}"),
                     );
-                    self.release = available(&tag)
+                    self.release = available(&tag);
+                    if self.page == Updates && self.work.is_none() {
+                        self.status = self
+                            .release
+                            .as_ref()
+                            .map(|v| format!("Доступна {v} · настройки и профиль сохранятся"))
+                            .unwrap_or_else(|| "Установлена актуальная версия".into());
+                    }
                 }
-                _ => log(
-                    home().join("watch.log"),
-                    "Не удалось проверить версию happy zapret на GitHub",
-                ),
+                _ => {
+                    if self.page == Updates && self.work.is_none() {
+                        self.status = "Нет связи или доступа к релизам GitHub".into();
+                    }
+                    log(
+                        home().join("watch.log"),
+                        "Не удалось проверить версию happy zapret на GitHub",
+                    );
+                }
             }
         }
         if self.work.is_some() {
@@ -182,6 +191,9 @@ impl App {
                     Err(e) => {
                         self.progress = -1;
                         self.status = format!("{e:#}");
+                        if self.job == "self" {
+                            self.release = None;
+                        }
                         log(home().join("watch.log"), &self.status)
                     }
                     Ok(()) => {
@@ -276,6 +288,7 @@ impl App {
                 }
                 self.visible = true
             }
+            "close" if self.job == "self" => {}
             "close" => match self.page {
                 Setup => return Ok(self.work.is_none()),
                 Main => self.visible = false,
@@ -362,7 +375,17 @@ impl App {
             }
             "updates" => {
                 self.page = Updates;
-                self.status = "Проверка последнего релиза на GitHub.".into()
+                self.status = self
+                    .release
+                    .as_ref()
+                    .map(|v| format!("Доступна {v} · настройки и профиль сохранятся"))
+                    .unwrap_or_else(|| {
+                        if self.lookup.is_some() {
+                            "Проверяю версию…".into()
+                        } else {
+                            "Проверить наличие новой версии на GitHub".into()
+                        }
+                    })
             }
             "releases" => open(RELEASES),
             "paste" => {
@@ -398,7 +421,15 @@ impl App {
                     self.launch(id)
                 }
             }
-            "check" | "self" => self.launch(id),
+            "check" => self.launch(id),
+            "lookup" if self.lookup.is_none() => {
+                self.status = "Проверяю версию…".into();
+                self.lookup = Some(thread::spawn(latest_app_tag));
+            }
+            "self" => {
+                self.page = Updates;
+                self.launch(id)
+            }
             x if x.starts_with("dir") => {
                 let p = self.dirs[x[3..].parse::<usize>()?].clone();
                 self.choose(p)?
