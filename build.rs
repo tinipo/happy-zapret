@@ -50,7 +50,7 @@ fn block(key: &str, typ: u16, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
     b
 }
 fn main() {
-    for f in ["stars.ico", "tray.rs", "build.rs", "Cargo.toml"] {
+    for f in ["assets/stars.ico", "src/tray.rs", "build.rs", "Cargo.toml"] {
         println!("cargo:rerun-if-changed={f}")
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -63,7 +63,7 @@ fn main() {
         .join(r"lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe");
     assert!(Command::new(rust)
         .args([
-            "tray.rs",
+            "src/tray.rs",
             "--edition=2021",
             "-C",
             &format!("linker={}", lld.display()),
@@ -80,7 +80,7 @@ fn main() {
         .success());
     let mut b = vec![];
     res(&mut b, 0, 0, &[]);
-    let ico = fs::read("stars.ico").unwrap();
+    let ico = fs::read("assets/stars.ico").unwrap();
     let mut group = ico[..6].to_vec();
     for i in 0..ico[4] as usize {
         let e = &ico[6 + i * 16..];

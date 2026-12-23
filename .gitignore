@@ -11,5 +11,11 @@ obj/
 active.txt
 status.txt
 result.txt
+comparison.txt
+rust-result.txt
+glass.txt
+mode.txt
+telegram-status.txt
+tg-latest.txt
 cancel
 /target/

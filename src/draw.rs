@@ -10,7 +10,7 @@ impl Art {
         let mut options = gif::DecodeOptions::new();
         options.set_color_output(gif::ColorOutput::RGBA);
         let mut reader = options
-            .read_info(&include_bytes!("../animation.gif")[..])
+            .read_info(&include_bytes!("../assets/animation.gif")[..])
             .unwrap();
         let (w, h) = (reader.width() as usize, reader.height() as usize);
         let mut src = vec![0u8; w * h];
