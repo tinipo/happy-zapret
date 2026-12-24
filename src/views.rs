@@ -19,9 +19,9 @@ impl App {
             )
         }
         c.t(
-            630,
+            596,
             20,
-            216,
+            204,
             13,
             &format!("Активен {}", short(&self.profile.alt)),
         );

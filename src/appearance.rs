@@ -250,9 +250,9 @@ impl App {
     }
     fn compact_view(&self, c: &mut Canvas) {
         self.stars(c, 15, 9, 29);
-        c.t(53, 14, 154, 16, NAME);
-        c.button(214, 7, 111, 36, "Развернуть", "expand", 2);
-        c.button(329, 7, 41, 36, "⚙", "settings", 2);
+        c.t(50, 14, 115, 15, NAME);
+        c.button(166, 7, 110, 36, "Развернуть", "expand", 2);
+        c.button(278, 7, 40, 36, "⚙", "settings", 2);
         c.fill(18, 51, 394, 1, 80);
         self.profile_title(c, 18, 63, 149, 40);
         self.meter(c, 172, 68, 112);

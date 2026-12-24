@@ -346,7 +346,9 @@ impl App {
         };
         let g = grade(&self.data);
         if page != Toast {
-            c.button(page.size().0 - 65, 6, 40, 40, "╳", "close", 2)
+            let close_x = page.size().0 - 65;
+            c.button(close_x - 44, 6, 40, 40, "─", "min", 2);
+            c.button(close_x, 6, 40, 40, "╳", "close", 2)
         }
         match page {
             Compact => self.compact_view(c),
@@ -357,7 +359,7 @@ impl App {
                 c.text(229, 17, 85, 14, &format!("v{VERSION}"), 187, true, false, 0);
                 c.button(482, 9, 164, 34, "Выбрать папку…", "folders", 2);
                 c.button(664, 9, 119, 34, "Настройки", "settings", 2);
-                c.button(800, 7, 40, 38, "─", "min", 2);
+
                 c.fill(24, 55, 864, 1, 80);
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
                 c.t(440, 72, 92, 14, &clock()[6..]);
@@ -1814,6 +1816,10 @@ fn layout_matrix() {
             let mut c = Canvas::scaled(w, h, scale);
             a.offset = 0;
             a.render(&mut c, page);
+            assert_eq!(
+                c.hits.iter().filter(|(_, key)| key == "min").count(),
+                usize::from(page != Toast)
+            );
             for (r, id) in &c.hits {
                 assert!(
                     r.left >= 0
@@ -1933,4 +1939,20 @@ assert_eq!(c.hit(415,18),"dismiss");
 assert_eq!(c.hit(300,170),"open");
 c.snap(&format!("toast-{name}"));
 }
+}
+
+#[test]
+fn minimize_keeps_settings() {
+    unsafe {
+        let h = create("HappyZapret.MinimizeTest", false);
+        assert!(!h.is_null());
+        let mut app = App::new(true);
+        app.page = Settings;
+        app.visible = true;
+        assert!(!app.act(h, "min").unwrap());
+        assert!(IsIconic(h) != 0 && app.visible && app.page == Settings);
+        ShowWindow(h, SW_RESTORE);
+        assert!(IsIconic(h) == 0 && app.page == Settings);
+        DestroyWindow(h);
+    }
 }
