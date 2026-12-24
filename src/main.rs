@@ -211,6 +211,9 @@ fn title(pid: u32) -> String {
     pair.1
 }
 fn short(s: &str) -> &str {
+    if s == "general" {
+        return "GENERAL";
+    }
     s.strip_prefix("general (")
         .unwrap_or(s)
         .trim_end_matches(')')
@@ -339,7 +342,7 @@ impl Profile {
             thread::sleep(ms(80));
         }
         thread::sleep(ms(400));
-        self.owned = active(&self.root)?.context("ALT не запустился")?;
+        self.owned = active(&self.root)?.context("Профиль не запустился")?;
         Ok(())
     }
     fn complete(&self, s: &Series, msg: &str) -> Result<()> {
@@ -384,7 +387,7 @@ impl Profile {
             }
         }
         ensure!(online(), "Сеть недоступна · профиль сохранён");
-        report(3, "Ошибка · начинаю подбор ALT", "");
+        report(3, "Ошибка · начинаю подбор профиля", "");
         self.scan("scan")
     }
     fn control(&mut self, mode: &str) -> Result<()> {
@@ -408,6 +411,11 @@ impl Profile {
         Ok(())
     }
     fn scan(&mut self, mode: &str) -> Result<()> {
+        ensure!(
+            matches!(mode, "quick" | "scan")
+                || profiles(&self.root).iter().any(|a| short(a) == mode),
+            "Профиль недоступен"
+        );
         let old = self.alt.clone();
         let result = self.try_scan(mode, &old);
         if result.is_err() {
@@ -429,7 +437,7 @@ impl Profile {
             return self.complete(&s, "Выбран вручную");
         }
         let mut rows = vec![];
-        let mut prior = Series::default();
+
         let mut candidates = vec![];
         for (i, a) in list.iter().enumerate() {
             cancelled()?;
@@ -450,9 +458,6 @@ impl Profile {
                 continue;
             }
             rows.push(row(a, &s));
-            if a == old {
-                prior = s.clone()
-            }
             if score(&s) >= 0 {
                 candidates.push((score(&s), a, i))
             }
@@ -470,7 +475,7 @@ impl Profile {
                 }
                 return self.complete(&parse(&rows[index]), "Быстрый подбор завершён");
             }
-            bail!("Нет рабочего ALT в коротком списке");
+            bail!("Нет рабочего профиля в коротком списке");
         }
         let mut finalists = Vec::new();
         // Keep both stages. A short sample and ten confirmation samples have different scores.
@@ -490,9 +495,6 @@ impl Profile {
                 continue;
             }
             rows[index] = row(a, &s);
-            if a == old {
-                prior = s.clone()
-            }
             if score(&s) >= 0 {
                 finalists.push((score(&s), a, s));
                 if finalists.len() == 3 {
@@ -503,13 +505,6 @@ impl Profile {
         finalists.sort_by_key(|f| f.0);
         cancelled()?;
         atomic(vault().join("comparison.txt"), rows.join("\n"))?;
-        if mode == "compare" {
-            if self.alt != old || active(&self.root)?.is_none() {
-                self.stop()?;
-                self.start(old)?;
-            }
-            return self.complete(&prior, "Сравнение завершено");
-        }
         for (_, a, s) in finalists {
             cancelled()?;
             if self.alt != *a || active(&self.root)?.is_none() {
@@ -520,7 +515,7 @@ impl Profile {
             }
             return self.complete(&s, "Подбор завершён");
         }
-        bail!("Нет рабочего ALT · возвращаю {}", short(old))
+        bail!("Нет рабочего профиля · возвращаю {}", short(old))
     }
 }
 fn main() {

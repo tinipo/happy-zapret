@@ -83,6 +83,7 @@ struct App {
     diag: diagnostics::Diagnostics,
     probing: Option<JoinHandle<diagnostics::Diagnostics>>,
     tails: bool,
+    history_stamp: String,
     rows: Vec<(String, Series)>,
     offset: usize,
     progress: i32,
@@ -101,7 +102,50 @@ struct App {
     lookup: Option<JoinHandle<Result<String>>>,
     version: String,
 }
+fn saved_time(path: &Path) -> Option<String> {
+    use windows_sys::Win32::System::Time::*;
+    let ticks = fs::metadata(path).ok()?.last_write_time();
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut t = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut t) == 0
+        {
+            return None;
+        }
+    }
+    Some(format!(
+        "{:02}.{:02} {:02}:{:02}:{:02}",
+        t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond
+    ))
+}
 impl App {
+    fn profile_title(&self, c: &mut Canvas, x: i32, y: i32, width: i32, size: i32) {
+        let lines = self.alt.split_once(" ALT").filter(|_| self.alt.len() > 12);
+        if let Some((base, n)) = lines {
+            let font = (size / 2).min(width * 16 / (base.len() as i32 * 9));
+            c.t(x, y, width, font, base);
+            c.t(x, y + size / 2, width, font, &format!("ALT{n}"));
+        } else {
+            let font = size.min(width * 16 / (self.alt.len().max(1) as i32 * 9));
+            c.text(
+                x,
+                y + (size - font) / 2,
+                width,
+                font,
+                &self.alt,
+                255,
+                true,
+                true,
+                0,
+            );
+        }
+    }
+
     fn new(setup: bool) -> Self {
         let profile = Profile::load().unwrap_or_default();
         let alt = short(&profile.alt).to_string();
@@ -163,6 +207,7 @@ impl App {
             installed: false,
             choice,
             dirs,
+            history_stamp: String::new(),
             rows: vec![],
             selected: None,
             diag: Default::default(),
@@ -191,12 +236,16 @@ impl App {
             version,
         };
         if !setup {
-            let s = read(home().join("rust-result.txt"));
-            if s.lines()
-                .nth(2)
-                .is_some_and(|x| x.starts_with(&format!("{}|", a.alt)))
-            {
-                a.apply(&s)
+            for file in [home().join("rust-result.txt"), vault().join("result.txt")] {
+                let s = read(file);
+                if s.lines().next() == Some("100")
+                    && s.lines()
+                        .nth(2)
+                        .is_some_and(|x| x.starts_with(&format!("{}|", a.alt)))
+                {
+                    a.apply(&s);
+                    break;
+                }
             }
         }
         a
@@ -213,17 +262,51 @@ impl App {
         }
     }
     fn table(&mut self) {
-        self.rows = read(vault().join("comparison.txt"))
-            .lines()
-            .map(|s| (s.split('|').next().unwrap_or("").into(), parse(s)))
-            .collect();
-        self.selected = None;
-        self.rows
-            .sort_by_key(|(_, s)| (score(s) < 0, s[0].len() != 10, score(s) as u32));
+        let path = vault().join("comparison.txt");
+        self.populate_history(
+            &profiles(&self.profile.root),
+            &read(&path),
+            saved_time(&path).unwrap_or_default(),
+        );
         self.page = Table;
         self.offset = 0;
         self.toast = false;
         self.visible = true;
+    }
+    fn populate_history(&mut self, list: &[String], saved: &str, when: String) {
+        self.selected = None;
+        self.rows = list
+            .iter()
+            .map(|p| {
+                let id = short(p);
+                let data = saved
+                    .lines()
+                    .find(|line| line.split('|').next() == Some(id))
+                    .map(parse)
+                    .unwrap_or_default();
+                (id.to_owned(), data)
+            })
+            .collect();
+        if self.rows.iter().any(|(_, s)| !s[0].is_empty()) {
+            self.history_stamp = format!("Последнее сравнение   /   {when}");
+        } else if let Some((_, data)) = self
+            .rows
+            .iter_mut()
+            .find(|(id, _)| id == &self.alt && !self.data[0].is_empty())
+        {
+            *data = self.data.clone();
+            self.history_stamp = format!("Последняя проверка   /   {}", self.when);
+        } else {
+            self.history_stamp = "Нет сохранённых замеров".into();
+        }
+        self.rows.sort_by_key(|(_, s)| {
+            (
+                s[0].is_empty(),
+                score(s) < 0,
+                s[0].len() != 10,
+                score(s) as u32,
+            )
+        });
     }
     fn main_art(&self, c: &mut Canvas) {
         if self.look.art == 0 {
@@ -259,7 +342,7 @@ impl App {
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
                 c.t(315, 77, 92, 14, &clock()[6..]);
                 c.button(263, 114, 133, 36, "Замеры  →", "details", 0);
-                c.text(23, 97, 372, 65, &self.alt, 255, true, true, 0);
+                self.profile_title(c, 23, 97, 234, 65);
                 c.label(28, 168, 230, 18, g);
                 self.meter(c, 263, 161, 133);
                 if !self.when.is_empty() {
@@ -345,15 +428,12 @@ impl App {
                             "{} / {}",
                             s.iter().filter(|x| **x >= 0).count(),
                             if busy
-                                && matches!(self.job.as_str(), "compare" | "scan" | "check")
+                                && matches!(self.job.as_str(), "scan" | "check")
                                 && n < 100
                                 && self.status.contains("из 10")
                             {
                                 10
-                            } else if busy
-                                && matches!(self.job.as_str(), "compare" | "scan")
-                                && n < 64
-                            {
+                            } else if busy && self.job == "scan" && n < 64 {
                                 3
                             } else if busy && n < 100 {
                                 5
@@ -466,8 +546,8 @@ impl App {
                 if busy {
                     c.button(250, 515, 220, 42, "Отменить", "cancel", 0)
                 } else {
-                    c.button(250, 515, 170, 42, "Подобрать ALT", "scan", 0);
-                    c.button(426, 515, 44, 42, "", "compare", 0);
+                    c.button(250, 515, 170, 42, "Подобрать профиль", "scan", 0);
+                    c.button(426, 515, 44, 42, "", "history", 0);
                     for i in -12i32..=12 {
                         let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
                         for y in [536 - h, 536 + h] {
@@ -517,7 +597,13 @@ impl App {
                 c.t(53, 11, 180, 15, NAME);
                 c.text(300, 12, 67, 14, &pct, 255, true, false, 2);
                 c.button(375, 4, 36, 34, "╳", "dismiss", 2);
-                c.label(17, 41, 278, 18, &format!("{}   /   {g}", self.alt));
+                c.label(
+                    17,
+                    41,
+                    288,
+                    if self.alt.len() > 10 { 13 } else { 18 },
+                    &format!("{}   /   {g}", self.alt),
+                );
                 self.art_at(c, 298, 39, 106);
                 for (i, s) in self.data[..3].iter().enumerate() {
                     c.t(
@@ -533,15 +619,12 @@ impl App {
                             val(delta(s, i == 2)),
                             s.iter().filter(|x| **x >= 0).count(),
                             if busy
-                                && matches!(self.job.as_str(), "compare" | "scan" | "check")
+                                && matches!(self.job.as_str(), "scan" | "check")
                                 && n < 100
                                 && self.status.contains("из 10")
                             {
                                 10
-                            } else if busy
-                                && matches!(self.job.as_str(), "compare" | "scan")
-                                && n < 64
-                            {
+                            } else if busy && self.job == "scan" && n < 64 {
                                 3
                             } else if busy && n < 100 {
                                 5
@@ -582,7 +665,10 @@ impl App {
                         "приложение и его ярлыки.",
                     ]
                 } else {
-                    ["Проверка соединения, сравнение ALT", "и запуск из трея."]
+                    [
+                        "Проверка соединения, сравнение профилей",
+                        "и запуск из трея.",
+                    ]
                 };
                 for (i, t) in lines.iter().enumerate() {
                     c.label(27, 139 + i as i32 * 21, 409, 15, t)
@@ -639,7 +725,7 @@ impl App {
                     0,
                 );
                 c.label(27,350,608,14,"Установка в Program Files. Windows запросит права для настройки двух задач запуска");
-                c.label(27, 369, 608, 14, "и подбора ALT.");
+                c.label(27, 369, 608, 14, "и подбора профиля.");
                 c.label(27, 403, 608, 14, &self.status);
                 prog(c, 26, 453, 608, n);
                 c.t(27, 487, 230, 13, "WINDOWS x64");
@@ -740,10 +826,14 @@ impl App {
                     "tails",
                     0,
                 );
-                let mut hint =
-                    "Нажмите на строку для деталей. Финалисты отмечены ★ и показаны первыми."
-                        .to_string();
-                let xs = [26, 124, 224, 320, 430, 510, 604, 683];
+                let mut hint = format!(
+                    "{}    ·    {}–{} из {}",
+                    self.history_stamp,
+                    (self.offset + 1).min(self.rows.len()),
+                    (self.offset + 14).min(self.rows.len()),
+                    self.rows.len()
+                );
+                let xs = [26, 207, 299, 387, 488, 566, 646, 727];
                 for (x, t) in xs.into_iter().zip([
                     "Профиль",
                     "YouTube",
@@ -760,8 +850,13 @@ impl App {
                     let y = 120 + 34 * (i - self.offset) as i32;
                     let active = a == short(&self.profile.alt);
                     let hot = c.hot == format!("row{i}") || c.hot == format!("pick{i}");
-                    if hot {
-                        hint=format!("{a}   /   {} серий   ·   успех {}   ·   нажмите для просмотра всех замеров",s[0].len(),stability(s));
+                    if hot && !s[0].is_empty() {
+                        hint = format!(
+                            "{}    ·    {a}   /   {} серий   ·   успех {}",
+                            self.history_stamp,
+                            s[0].len(),
+                            stability(s)
+                        );
                     }
                     c.fill(
                         16,
@@ -778,44 +873,50 @@ impl App {
                             7
                         },
                     );
-                    c.target(16, y, 797, 33, &format!("row{i}"));
+                    if !s[0].is_empty() {
+                        c.target(16, y, 797, 33, &format!("row{i}"));
+                    }
                     c.t(
                         26,
                         y + 6,
-                        98,
-                        15,
+                        178,
+                        if a.len() > 16 { 13 } else { 15 },
                         &format!(
                             "{a}{}{}",
                             if s[0].len() == 10 { " ★" } else { "" },
                             if active { " •" } else { "" }
                         ),
                     );
-                    for j in 0..3 {
-                        c.t(
-                            xs[1 + j],
-                            y + 6,
-                            100,
-                            15,
-                            &format!(
-                                "{}{}",
-                                val(if self.tails { p95(&s[j]) } else { med(&s[j]) }),
-                                if s[j].contains(&-1) { " !" } else { "" }
-                            ),
-                        )
+                    if s[0].is_empty() {
+                        c.text(207, y + 6, 200, 15, "not tested", 170, true, false, 0);
+                    } else {
+                        for j in 0..3 {
+                            c.t(
+                                xs[1 + j],
+                                y + 6,
+                                100,
+                                15,
+                                &format!(
+                                    "{}{}",
+                                    val(if self.tails { p95(&s[j]) } else { med(&s[j]) }),
+                                    if s[j].contains(&-1) { " !" } else { "" }
+                                ),
+                            )
+                        }
+                        c.t(488, y + 6, 76, 15, &val(delta(&s[2], true)));
+                        c.t(566, y + 6, 85, 15, &stability(s));
+                        c.t(646, y + 6, 60, 15, &val(quality(s)));
                     }
-                    c.t(430, y + 6, 76, 15, &val(delta(&s[2], true)));
-                    c.t(510, y + 6, 85, 15, &stability(s));
-                    c.t(604, y + 6, 66, 15, &val(quality(s)));
                     let pick = format!("pick{i}");
                     c.button(
-                        672,
+                        711,
                         y + 2,
-                        138,
+                        99,
                         29,
                         if active {
                             "Активен"
                         } else if s[0].is_empty() {
-                            "Не запущен"
+                            "—"
                         } else {
                             "Выбрать"
                         },
@@ -823,8 +924,16 @@ impl App {
                         if i == 0 { 1 } else { 2 },
                     )
                 }
-                c.label(25, 65, 805, 14, &hint);
-                c.label(24,602,808,13,"Больше баллов — лучше.   !  Есть ошибки.   —  Нет данных или ALT исключён из автоподбора.");
+                c.label(25, 65, 677, 14, &hint);
+                if self.rows.len() > 14 {
+                    if self.offset > 0 {
+                        c.button(712, 62, 46, 26, "↑", "prevrows", 0);
+                    }
+                    if self.offset + 14 < self.rows.len() {
+                        c.button(765, 62, 46, 26, "↓", "nextrows", 0);
+                    }
+                }
+                c.label(24,602,808,13,"★ Финалист   ·   ! Есть ошибки   ·   Колесо мыши — прокрутка   ·   Нажмите на строку для подробностей.");
                 c.label(
                     24,
                     633,
@@ -889,6 +998,42 @@ unsafe fn create(cls: &str, pop: bool) -> HWND {
         null(),
     )
 }
+// Use capture instead of a modal caption drag, so WM_TIMER stays in our event loop.
+#[derive(Default)]
+struct Drag(Option<(i32, i32)>);
+impl Drag {
+    unsafe fn begin(&mut self, h: HWND, pt: POINT) {
+        let mut rect = RECT::default();
+        if GetWindowRect(h, &mut rect) != 0 {
+            SetCapture(h);
+            if GetCapture() == h {
+                self.0 = Some((pt.x - rect.left, pt.y - rect.top));
+            }
+        }
+    }
+    unsafe fn handle(&mut self, h: HWND, msg: &MSG) -> bool {
+        let Some((dx, dy)) = self.0 else { return false };
+        if GetCapture() != h {
+            self.0 = None;
+            return false;
+        }
+        if msg.message == WM_LBUTTONUP || msg.wParam & 1 == 0 {
+            ReleaseCapture();
+            self.0 = None;
+        } else {
+            SetWindowPos(
+                h,
+                null_mut(),
+                msg.pt.x - dx,
+                msg.pt.y - dy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        true
+    }
+}
 pub fn run(mode: &str) -> Result<()> {
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize as _);
@@ -944,10 +1089,8 @@ pub fn run(mode: &str) -> Result<()> {
         let mut app = App::new(setup);
         app.visible = setup || !matches!(mode, "/startup" | "/traycheck" | "/menu" | "/resume");
         let mut page = app.page;
-        let mut c = Canvas::new(page.size().0, page.size().1);
-        let mut mini = Canvas::new(418, 210);
-        c.place(h, false);
-        mini.place(pop, true);
+        let mut main_canvas: Option<Canvas> = None;
+        let mut toast_canvas: Option<Canvas> = None;
         let mut style = 99;
         let mut shown = false;
         let animation_start = Instant::now();
@@ -976,9 +1119,10 @@ pub fn run(mode: &str) -> Result<()> {
         let mut idle = 0;
         let mut net_waits = 0;
         let mut resume_requested = false;
+        let mut drag = Drag::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let is_pop = msg.hwnd == pop;
-            let canvas = if is_pop { &mut mini } else { &mut c };
+
             let mut id = String::new();
             match msg.message {
                 WM_TIMER if msg.hwnd == h && msg.wParam == 1 => {
@@ -1022,6 +1166,16 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                 }
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    if drag.handle(h, &msg) {
+                        continue;
+                    }
+                    let Some(canvas) = (if is_pop {
+                        toast_canvas.as_mut()
+                    } else {
+                        main_canvas.as_mut()
+                    }) else {
+                        continue;
+                    };
                     let hit =
                         canvas.hit(msg.lParam as i16 as i32, (msg.lParam >> 16) as i16 as i32);
                     let hand = !hit.is_empty();
@@ -1030,8 +1184,8 @@ pub fn run(mode: &str) -> Result<()> {
                         if hand { IDC_HAND } else { IDC_ARROW },
                     ));
                     if msg.message == WM_LBUTTONDOWN && !hand && !is_pop {
-                        ReleaseCapture();
-                        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as _, 0);
+                        drag.begin(h, msg.pt);
+                        canvas.hot.clear();
                         continue;
                     }
                     if msg.message == WM_LBUTTONUP {
@@ -1093,9 +1247,9 @@ pub fn run(mode: &str) -> Result<()> {
             if !id.is_empty() {
                 if matches!(
                     id.as_str(),
-                    "check" | "scan" | "compare" | "quick" | "restart" | "resume" | "proxyrestart"
+                    "check" | "scan" | "quick" | "restart" | "resume" | "proxyrestart"
                 ) || id.starts_with("pause")
-                    || id.starts_with("ALT")
+                    || profile_id(&id)
                 {
                     start = None
                 }
@@ -1108,7 +1262,8 @@ pub fn run(mode: &str) -> Result<()> {
                     _ => {}
                 }
             }
-            let main_open = !app.setup && app.visible && IsIconic(h) == 0;
+            let drawable = app.visible && IsIconic(h) == 0;
+            let main_open = !app.setup && drawable;
             if app.auto_update
                 && main_open
                 && !was_open
@@ -1119,18 +1274,19 @@ pub fn run(mode: &str) -> Result<()> {
                 app.lookup = Some(thread::spawn(latest_app_tag));
             }
             was_open = main_open;
-            app.art_time = animation_start.elapsed().as_secs_f64();
-            app.frame = if app.look.motion {
-                app.art
-                    .as_ref()
-                    .map_or(0, |art| art.frame(animation_start.elapsed()))
-            } else {
-                0
-            };
+            if app.toast || (drawable && matches!(app.page, Main | Compact | Setup | Settings)) {
+                app.art_time = animation_start.elapsed().as_secs_f64();
+                app.frame = if app.look.motion {
+                    app.art
+                        .as_ref()
+                        .map_or(0, |art| art.frame(animation_start.elapsed()))
+                } else {
+                    0
+                };
+            }
             if page != app.page {
                 page = app.page;
-                c = Canvas::new(page.size().0, page.size().1);
-                c.place(h, false)
+                main_canvas = None;
             }
             if style != app.glass * 3 + app.look.blur {
                 style = app.glass * 3 + app.look.blur;
@@ -1138,8 +1294,13 @@ pub fn run(mode: &str) -> Result<()> {
                 glass(pop, app.glass, app.look.blur)
             }
             if app.visible {
-                if IsIconic(h) == 0 {
-                    app.render(&mut c, page);
+                if drawable {
+                    let c = main_canvas.get_or_insert_with(|| {
+                        let c = Canvas::new(page.size().0, page.size().1);
+                        c.place(h, false);
+                        c
+                    });
+                    app.render(c, page);
                     c.show(h, app.alpha(), 255)
                 }
                 if IsWindowVisible(h) == 0 {
@@ -1150,7 +1311,12 @@ pub fn run(mode: &str) -> Result<()> {
                 ShowWindow(h, SW_HIDE);
             }
             if app.toast {
-                app.render(&mut mini, Toast);
+                let mini = toast_canvas.get_or_insert_with(|| {
+                    let c = Canvas::new(418, 210);
+                    c.place(pop, true);
+                    c
+                });
+                app.render(mini, Toast);
                 if !shown {
                     app.appeared = Instant::now();
                     shown = true;
@@ -1170,6 +1336,7 @@ pub fn run(mode: &str) -> Result<()> {
                 }
             } else if IsWindowVisible(pop) != 0 {
                 shown = false;
+                toast_canvas = None;
                 ShowWindow(pop, SW_HIDE);
             }
         }
@@ -1354,5 +1521,105 @@ fn no_auto_update_when_disabled_or_hidden() {
         a.poll();
         assert!(a.work.is_none());
         assert!(!a.auto_pending);
+    }
+}
+
+#[test]
+fn eye_history() {
+    let mut a = App::new(true);
+    let mut c = Canvas::new(720, 610);
+    a.setup = false;
+    a.render(&mut c, Main);
+    assert!(c.hits.iter().any(|(_, id)| id == "history"));
+    a.act(null_mut(), "history").unwrap();
+    assert!(a.page == Table && a.work.is_none() && !a.toast);
+    let names = [
+        "general (ALT)",
+        "general (EXP)",
+        "general (FAKE TLS AUTO ALT4)",
+        "general (SIMPLE FAKE ALT2)",
+        "general",
+    ]
+    .map(String::from);
+    a.alt = "FAKE TLS AUTO ALT4".into();
+    a.profile.alt = names[2].clone();
+    a.status = "Все тесты пройдены".into();
+    a.progress = 100;
+    a.reveal = Instant::now() - ms(800);
+    a.data = parse("FAKE TLS AUTO ALT4|3|21,20,19|60,55,50|28,27,26");
+    a.when = "24.12 14:01:02".into();
+    a.populate_history(&names, "", String::new());
+    assert_eq!(a.rows.len(), 5);
+    assert_eq!(a.rows[0].1, a.data);
+    assert!(a.rows[1..].iter().all(|(_, s)| s[0].is_empty()));
+    assert!(a.history_stamp.contains(&a.when));
+    for (page, file) in [
+        (Table, "first-check"),
+        (Main, "long-profile"),
+        (Compact, "long-compact"),
+        (Toast, "long-toast"),
+    ] {
+        let (x, y) = page.size();
+        let mut c = Canvas::new(x, y);
+        a.render(&mut c, page);
+        c.snap(file);
+    }
+    a.populate_history(
+        &names,
+        "EXP|3|22,20,21|19,22,17|42,36,39\nALT|3|44,45,43|39,30,44|55,45,47",
+        "23.12 20:31:40".into(),
+    );
+    assert!(a.history_stamp.contains("23.12 20:31:40"));
+    assert_eq!(a.rows.iter().filter(|(_, s)| !s[0].is_empty()).count(), 2);
+    let all: Vec<_> = (1..=24).map(|i| format!("general (ALT{i})")).collect();
+    a.populate_history(&all, "", String::new());
+    a.act(null_mut(), "nextrows").unwrap();
+    assert_eq!(a.offset, 10);
+    a.act(null_mut(), "prevrows").unwrap();
+    assert_eq!(a.offset, 0);
+    a.data = Series::default();
+    a.populate_history(&names, "", String::new());
+    assert!(a.rows.iter().all(|(_, s)| s[0].is_empty()));
+}
+
+#[test]
+fn animation_during_drag() {
+    unsafe {
+        let h = create("HappyZapret.HiddenDragTest", false);
+        assert!(!h.is_null());
+        let mut drag = Drag::default();
+        let mut c = Canvas::new(720, 610);
+        let mut app = App::new(true);
+        app.look = Look::default();
+        app.art = Some(Art::load());
+        let begin = Instant::now();
+        drag.begin(h, POINT { x: 10, y: 15 });
+        assert_eq!(GetCapture(), h);
+        assert_ne!(SetTimer(h, 1, 100, None), 0);
+        let mut frames = std::collections::HashSet::new();
+        for i in 1..=5 {
+            let mut msg = MSG::default();
+            assert!(GetMessageW(&mut msg, h, WM_TIMER, WM_TIMER) > 0);
+            msg.message = WM_MOUSEMOVE;
+            msg.pt = POINT {
+                x: 10 + i * 8,
+                y: 15 + i * 4,
+            };
+            msg.wParam = 1;
+            assert!(drag.handle(h, &msg));
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r);
+            assert_eq!((r.left, r.top), (i * 8, i * 4));
+            app.frame = app.art.as_ref().unwrap().frame(begin.elapsed());
+            app.render(&mut c, Main);
+            frames.insert(app.frame);
+        }
+        let mut up = MSG::default();
+        up.message = WM_LBUTTONUP;
+        assert!(drag.handle(h, &up));
+        assert_ne!(GetCapture(), h);
+        KillTimer(h, 1);
+        DestroyWindow(h);
+        assert!(frames.len() >= 3);
     }
 }

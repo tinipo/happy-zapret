@@ -103,6 +103,58 @@ pub fn latest() -> Result<(String, String)> {
             .into(),
     ))
 }
+// Older folder imports retained just the numbered ALT family.
+pub fn legacy_profiles(root: &Path) -> bool {
+    let list = profiles(root);
+    version(root) == "2.0.0" && list.len() == 14 && list.iter().all(|a| short(a).starts_with("ALT"))
+}
+pub fn restore_profiles(root: &Path) -> Result<()> {
+    let bytes=fetch("https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip",ZAP_HASH)?;
+    add_missing(root, &bytes)
+}
+fn add_missing(root: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Read;
+    safe(root)?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let prefix = "zapret-discord-youtube-2.0.0/";
+    for file in ["service.bat", "bin/winws2.exe"] {
+        let mut expected = Vec::new();
+        zip.by_name(&format!("{prefix}{file}"))?
+            .read_to_end(&mut expected)?;
+        ensure!(
+            fs::read(root.join(file))? == expected,
+            "Сборка отличается от официальной"
+        );
+    }
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let filename = entry.name()?;
+        let Some(name) = filename.strip_prefix(prefix) else {
+            continue;
+        };
+        if name != "general.bat"
+            && !name
+                .strip_prefix("general (")
+                .and_then(|n| n.strip_suffix(").bat"))
+                .is_some_and(|id| profile_id(id) && !id.starts_with("ALT"))
+        {
+            continue;
+        }
+        let path = root.join(name);
+        if path.try_exists()? {
+            continue;
+        }
+        let tmp = root.join(format!("{}.tmp", stamp()));
+        let mut out = fs::File::create_new(&tmp)?;
+        let result = std::io::copy(&mut entry, &mut out);
+        drop(out);
+        let commit = result.and_then(|_| fs::hard_link(&tmp, &path));
+        let _ = fs::remove_file(tmp);
+        commit?;
+    }
+    Ok(())
+}
+
 pub fn download_zap(root: &Path, v: &str, hash: &str) -> Result<()> {
     let prefix = format!("zapret-discord-youtube-{v}");
     let b = fetch(
@@ -186,7 +238,7 @@ pub fn update(p: &mut Profile) -> Result<()> {
     download_zap(&q.root, &v, &hash)?;
     report(55, "Переношу пользовательские файлы…", "");
     transfer(&p.root, &q.root)?;
-    ensure!(profiles(&q.root).contains(&p.alt), "Нет текущего ALT");
+    ensure!(profiles(&q.root).contains(&p.alt), "Нет текущего профиля");
     cancelled()?;
     let running = active(&p.root)?.is_some();
     p.stop()?;
@@ -645,6 +697,18 @@ fn archive() -> Result<()> {
     let d = env::temp_dir().join(format!("happy-test-{}", stamp()));
     download_zap(&d, "2.0.0", ZAP_HASH)?;
     assert!(valid(&d));
+    let list = profiles(&d);
+    assert_eq!(list.len(), 24);
+    for a in &list {
+        if !short(a).starts_with("ALT") {
+            fs::remove_file(d.join(format!("{a}.bat")))?;
+        }
+    }
+    assert!(legacy_profiles(&d));
+    fs::write(d.join("general (ALT11).bat"), "custom")?;
+    restore_profiles(&d)?;
+    assert_eq!(profiles(&d), list);
+    assert_eq!(read(d.join("general (ALT11).bat")), "custom");
     fs::remove_dir_all(d)?;
     Ok(())
 }

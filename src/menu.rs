@@ -69,8 +69,8 @@ impl App {
         sep();
         item(root, 1, "Открыть", true);
         item(root, 2, "Проверить соединение", can_run);
-        item(root, 3, "Быстрый подбор · до 3 ALT", can_run);
-        item(root, 4, "Подобрать из всех ALT…", can_run);
+        item(root, 3, "Быстрый подбор · до 3 профилей", can_run);
+        item(root, 4, "Сравнить все профили…", can_run);
         let list = CreatePopupMenu();
         for (i, p) in alts.iter().enumerate() {
             let name = short(p);
@@ -90,7 +90,7 @@ impl App {
                     MF_GRAYED
                 },
             list as usize,
-            w("Выбрать ALT").as_ptr(),
+            w("Выбрать профиль").as_ptr(),
         );
         sep();
         item(root, 5, "Перезапустить zapret", can_run);

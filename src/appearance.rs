@@ -250,7 +250,7 @@ impl App {
         c.button(214, 7, 111, 36, "Развернуть", "expand", 2);
         c.button(329, 7, 41, 36, "⚙", "settings", 2);
         c.fill(18, 51, 394, 1, 80);
-        c.text(18, 63, 172, 40, &self.alt, 255, true, true, 0);
+        self.profile_title(c, 18, 63, 149, 40);
         self.meter(c, 172, 68, 112);
         self.art_at(c, 303, 58, 98);
         c.label(20, 113, 280, 16, grade(&self.data));

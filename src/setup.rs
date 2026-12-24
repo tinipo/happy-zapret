@@ -42,19 +42,42 @@ fn entries(p: &Path) -> impl Iterator<Item = P> {
         .flatten()
         .map(|e| e.path())
 }
+fn family(name: &str) -> Option<usize> {
+    for (i, prefix) in ["ALT", "EXP", "FAKE TLS AUTO", "FAKE TLS", "SIMPLE FAKE"]
+        .iter()
+        .enumerate()
+    {
+        if let Some(tail) = name.strip_prefix(prefix) {
+            let digits = if i == 0 || tail.is_empty() {
+                tail
+            } else if let Some(n) = tail.strip_prefix(" ALT") {
+                n
+            } else {
+                tail
+            };
+            if digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+pub fn profile_id(s: &str) -> bool {
+    s == "GENERAL" || family(s).is_some()
+}
 pub fn profiles(dir: &Path) -> Vec<String> {
-    let mut a: Vec<_> = entries(dir)
+    let mut list: Vec<_> = entries(dir)
         .filter(|p| p.is_file())
         .filter_map(|p| {
-            let s = p.file_name()?.to_str()?;
-            let n = s.strip_prefix("general (ALT")?.strip_suffix(").bat")?;
-            n.bytes()
-                .all(|c| c.is_ascii_digit())
-                .then(|| format!("general (ALT{n})"))
+            let stem = p.file_name()?.to_str()?.strip_suffix(".bat")?;
+            if stem != "general" {
+                family(stem.strip_prefix("general (")?.strip_suffix(')')?)?;
+            }
+            Some(stem.to_owned())
         })
         .collect();
-    a.sort_by_key(|s| (s.len(), s.clone()));
-    a
+    list.sort_by_cached_key(|s| (family(short(s)).unwrap_or(5), s.len(), s.clone()));
+    list
 }
 pub fn valid(dir: &Path) -> bool {
     !dir.as_os_str().is_empty()
@@ -255,6 +278,14 @@ pub fn install(arg: &str) -> Result<()> {
         "Установка другого пользователя"
     );
     let p = prepare(arg, &Profile::load().unwrap_or_default())?;
+    if arg == "/keep" && legacy_profiles(&p.root) {
+        if let Err(e) = restore_profiles(&p.root) {
+            log(
+                vault().join("service.log"),
+                &format!("Профили не дополнены: {e}"),
+            );
+        }
+    }
     let staged = vault().join(format!("{}.tmp", stamp()));
     atomic(staged.clone(), fs::read(env::current_exe()?)?)?;
     register(&id).context("Планировщик Windows")?;
@@ -391,8 +422,8 @@ pub fn dispatch(job: &str) -> Result<()> {
     let mut scheduled = None;
     let child = if matches!(
         job,
-        "check" | "scan" | "compare" | "quick" | "pause" | "resume" | "restart"
-    ) || job.starts_with("ALT")
+        "check" | "scan" | "quick" | "pause" | "resume" | "restart"
+    ) || profile_id(job)
     {
         let name = task(if job == "check" { "check" } else { "scan" }, &sid()?);
         ensure!(
@@ -513,7 +544,22 @@ mod tests {
             profiles(&src),
             ["general (ALT)", "general (ALT2)", "general (ALT11)"]
         );
+        for name in [
+            "general",
+            "general (EXP)",
+            "general (FAKE TLS AUTO ALT4)",
+            "general (SIMPLE FAKE ALT2)",
+            "general (FAKE TLS & echo)",
+            "general (EXP%PATH%)",
+            "general (OTHER)",
+        ] {
+            fs::write(src.join(format!("{name}.bat")), "fixture")?;
+        }
+        assert_eq!(profiles(&src).len(), 7);
         copy(&src, &dst)?;
+        assert_eq!(profiles(&src), profiles(&dst));
+        assert!(profiles(&dst).iter().all(|p| profile_id(short(p))));
+        assert!(!dst.join("general (FAKE TLS & echo).bat").exists());
         assert!(valid(&dst) && protected_files(&dst));
         assert_eq!(read(dst.join("hosts")), "test");
         assert!(!dst.join("unrelated.txt").exists() && !dst.join("utils/unrelated.exe").exists());

@@ -255,9 +255,6 @@ impl App {
                             self.installed = true;
                             self.choice = self.profile.root.display().to_string()
                         }
-                        if self.job == "compare" && self.progress == 100 {
-                            self.table()
-                        }
                     }
                 }
                 self.until = Some(Instant::now() + ms(2000));
@@ -316,14 +313,14 @@ impl App {
         }
         match id {
             "quick" => {
-                if ask("Проверить текущий ALT и до двух кандидатов? Связь может прерваться.")
+                if ask("Проверить текущий профиль и до двух кандидатов? Связь может прерваться.")
                 {
                     self.launch(id)
                 }
             }
             "pause5" | "pause15" | "pause30" | "pause99" | "restart" | "resume"
             | "proxyrestart" => self.launch(id),
-            x if x.starts_with("ALT") => self.launch(x),
+            x if profile_id(x) => self.launch(x),
             "exit" => {
                 if matches!(pause_state(), 5 | 15 | 30)
                     && !ask("Выход отменит таймер возобновления zapret. Выйти?")
@@ -411,6 +408,8 @@ impl App {
                 self.page = Details
             }
             "history" => self.table(),
+            "prevrows" => self.offset = self.offset.saturating_sub(14),
+            "nextrows" => self.offset = (self.offset + 14).min(self.rows.len().saturating_sub(14)),
             "diag" => {
                 self.selected = None;
                 self.page = Diag
@@ -456,14 +455,9 @@ impl App {
                 self.page = Main;
                 self.launch(id)
             }
-            "scan" | "compare" => {
-                if ask(if id == "scan" {
-                    "Проверить все ALT и сравнить тройку лучших по 10 сериям? Связь может прерываться."
-                } else {
-                    "Проверить все ALT, уточнить тройку лучших и открыть таблицу? До выбора вернётся текущий профиль. Связь может прерываться."
-                }) {
-                    self.launch(id)
-                }
+            "scan" => {
+                let count = profiles(&self.profile.root).len();
+                if ask(&format!("Проверить все профили ({count}) и сравнить тройку лучших по 10 сериям? Связь может прерываться.")){self.launch(id)}
             }
             "clean" => {
                 if ask("Отправить старые сборки без hosts в корзину?")

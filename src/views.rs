@@ -2,7 +2,7 @@ impl App {
     fn views(&self, c: &mut Canvas, page: Page) {
         for (i, (label, id, p)) in [
             ("Замеры", "details", Details),
-            ("Все ALT", "history", Table),
+            ("Профили", "history", Table),
             ("Диагностика", "diag", Diag),
         ]
         .into_iter()
@@ -19,10 +19,10 @@ impl App {
             )
         }
         c.t(
-            603,
+            596,
             20,
-            180,
-            15,
+            204,
+            13,
             &format!("Активен {}", short(&self.profile.alt)),
         );
         c.fill(24, 56, 802, 1, 80);
@@ -34,7 +34,17 @@ impl App {
             .and_then(|i| self.rows.get(i))
             .map(|(a, s)| (a, s))
             .unwrap_or((&self.alt, &self.data));
-        c.text(25, 75, 240, 26, name, 255, true, true, 0);
+        c.text(
+            25,
+            75,
+            226,
+            if name.len() > 13 { 18 } else { 26 },
+            name,
+            255,
+            true,
+            true,
+            0,
+        );
         c.t(
             256,
             81,
@@ -163,7 +173,7 @@ impl App {
                 self.diag.ping.get(i).map(String::as_str).unwrap_or("—"),
             )
         }
-        c.label(26,557,798,14,"ICMP до DNS-серверов. Нет ответа — возможна фильтрация. Эти данные не влияют на выбор ALT.");
+        c.label(26,557,798,14,"ICMP до DNS-серверов. Нет ответа — возможна фильтрация. Эти данные не влияют на выбор профиля.");
         c.label(
             26,
             583,
