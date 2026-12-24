@@ -78,6 +78,8 @@ impl App {
         if self.work.is_some() {
             return;
         }
+        self.fresh_measurement = false;
+        self.proxy_fresh = false;
         if pause_state() != 0
             && !matches!(
                 job,
@@ -85,6 +87,7 @@ impl App {
             )
         {
             self.status = "Пауза · возобновите zapret в трее".into();
+            self.progress = -1;
             self.toast = true;
             self.until = Some(Instant::now() + ms(2000));
             return;
@@ -101,6 +104,7 @@ impl App {
             && active(&self.profile.root).is_err()
         {
             self.status = "Работает другая копия zapret".into();
+            self.progress = -1;
             self.toast = true;
             self.until = Some(Instant::now() + ms(2000));
             return;
@@ -219,6 +223,7 @@ impl App {
                 self.apply(&s)
             }
             if let Some((s, v)) = PROXY.lock().unwrap().take() {
+                self.proxy_fresh = true;
                 self.tg_status = s;
                 self.tg_version = v
             }

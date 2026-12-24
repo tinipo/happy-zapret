@@ -38,7 +38,7 @@ impl Page {
     fn size(self) -> (i32, i32) {
         match self {
             Compact => (430, 322),
-            Toast => (418, 210),
+            Toast => (448, 224),
             Main | Settings | Setup | Updates | Folders | Details | Diag | Table => (912, 608),
         }
     }
@@ -100,6 +100,8 @@ struct App {
     history_stamp: String,
     rows: Vec<(String, Series)>,
     offset: usize,
+    fresh_measurement: bool,
+    proxy_fresh: bool,
     progress: i32,
     status: String,
     data: Series,
@@ -228,6 +230,8 @@ impl App {
             probing: None,
             tails: false,
             offset: 0,
+            fresh_measurement: false,
+            proxy_fresh: false,
             progress: 0,
             status: if setup {
                 "Активный профиль продолжит работать."
@@ -268,9 +272,11 @@ impl App {
         let mut l = s.lines();
         self.progress = l.next().unwrap_or("0").parse().unwrap_or(0);
         self.status = l.next().unwrap_or("").into();
+        self.fresh_measurement = false;
         if let Some(row) = l.next().filter(|s| s.contains('|')) {
             self.alt = row.split('|').next().unwrap().into();
             self.data = parse(row);
+            self.fresh_measurement = !self.data[0].is_empty();
             self.reveal = Instant::now();
             self.when = l.next().unwrap_or_default().into()
         }
@@ -599,58 +605,129 @@ impl App {
                 c.button(696, 561, 202, 39, "Убрать старые сборки", "clean", 2);
             }
             Toast => {
-                c.target(0, 0, 418, 210, "open");
-                self.stars(c, 16, 7, 28);
-                c.t(
-                    202,
-                    12,
-                    95,
-                    14,
-                    &format!("{} / 100", val(quality(&self.data))),
-                );
-                c.t(53, 11, 180, 15, NAME);
-                c.text(300, 12, 67, 14, &pct, 255, true, false, 2);
-                c.button(375, 4, 36, 34, "╳", "dismiss", 2);
-                c.label(
-                    17,
-                    41,
-                    288,
-                    if self.alt.len() > 10 { 13 } else { 18 },
-                    &format!("{}   /   {g}", self.alt),
-                );
-                self.art_at(c, 298, 39, 106);
-                for (i, s) in self.data[..3].iter().enumerate() {
-                    c.t(
-                        18,
-                        71 + 15 * i as i32,
-                        280,
-                        13,
-                        &format!(
-                            "{:11}{:>4} мс {} {:>4}  {}/{}",
-                            SERVICES[i],
-                            val(med(s)),
-                            if i == 2 { "J" } else { "Δ" },
-                            val(delta(s, i == 2)),
-                            s.iter().filter(|x| **x >= 0).count(),
-                            if busy
-                                && matches!(self.job.as_str(), "scan" | "check")
-                                && n < 100
-                                && self.status.contains("из 10")
-                            {
-                                10
-                            } else if busy && self.job == "scan" && n < 64 {
-                                3
-                            } else if busy && n < 100 {
-                                5
-                            } else {
-                                s.len().max(1)
-                            }
-                        ),
-                    )
+                let (w, h) = Toast.size();
+                c.target(0, 0, w, h, "open");
+                let progress = self.progress;
+                let show = self.fresh_measurement && progress > 0;
+                let name = self
+                    .status
+                    .strip_suffix(" · проверка сервисов")
+                    .or_else(|| {
+                        self.status
+                            .strip_prefix("Подбор ")
+                            .and_then(|s| s.split_once(" · ").map(|v| v.1))
+                    })
+                    .filter(|n| profile_id(n))
+                    .unwrap_or(&self.alt);
+                let msg = self
+                    .status
+                    .strip_prefix(name)
+                    .and_then(|s| s.strip_prefix(" · "))
+                    .unwrap_or(&self.status);
+                let expected = msg
+                    .rsplit_once(" из ")
+                    .and_then(|(_, n)| n.parse::<usize>().ok())
+                    .filter(|n| [3, 5, 10].contains(n))
+                    .unwrap_or(self.data[0].len());
+                let desc = if progress == 0 && self.status.contains("сеть") {
+                    "Проверка начнётся после подключения".to_owned()
+                } else if progress == 100 && show {
+                    let result = match msg {
+                        "Все тесты пройдены" => "Все сервисы доступны",
+                        other => other,
+                    };
+                    if result == g {
+                        g.to_owned()
+                    } else {
+                        format!("{result} · {g}")
+                    }
+                } else if msg.starts_with("YouTube ") {
+                    "Завершаю замеры…".into()
+                } else if let Some(step) = msg.strip_prefix("Проверка · ") {
+                    format!("Проверка сервисов · {step}")
+                } else if let Some(count) = msg
+                    .strip_prefix("Подбор ")
+                    .and_then(|s| s.split_once(" · "))
+                {
+                    format!("Подбор профиля · {}", count.0)
+                } else {
+                    msg.to_owned()
+                };
+                c.icon(16, 6, 25);
+                c.t(48, 9, 175, 15, NAME);
+                let done = progress == 100 && show;
+                let pct = if done {
+                    format!("{} / 100", quality(&self.data))
+                } else if progress < 0 {
+                    "[ × ]".into()
+                } else if progress == 0 {
+                    "Ожидание".into()
+                } else {
+                    format!("{progress}%")
+                };
+                c.text(222, 9, 165, 15, &pct, 245, true, true, 2);
+                c.button(397, 2, 40, 34, "╳", "dismiss", 2);
+                c.fill(18, 39, 412, 1, 77);
+                c.text(18, 46, 279, 20, name, 255, true, true, 0);
+                self.art_at(c, 300, 42, 132);
+                for (i, v) in self.data[..3].iter().enumerate() {
+                    let y = 76 + i as i32 * 21;
+                    c.t(18, y, 94, 14, SERVICES[i]);
+
+                    let n = if show { unit(med(v)) } else { "—".into() };
+                    c.text(108, y, 64, 14, &n, 255, true, true, 2);
+                    let delta = if show && v.len() >= 2 {
+                        format!("{} {}", if i == 2 { "J" } else { "Δ" }, delta(v, i == 2))
+                    } else {
+                        "—".into()
+                    };
+                    c.text(180, y, 58, 14, &delta, 220, true, false, 2);
+                    let ratio = if show {
+                        format!(
+                            "{}/{}",
+                            v.iter().filter(|x| **x >= 0).count(),
+                            if done { v.len() } else { expected }
+                        )
+                    } else {
+                        "—".into()
+                    };
+                    c.text(242, y, 52, 14, &ratio, 225, true, false, 2);
                 }
-                c.t(18, 128, 388, 13, &format!("TGWS  ·  {}", self.tg_status));
-                c.label(18, 156, 385, 14, &self.status);
-                prog(c, 18, 192, 382, n)
+                c.text(
+                    18,
+                    151,
+                    410,
+                    13,
+                    &format!(
+                        "TGWS  ·  {}",
+                        if progress == 0 || self.tg_status.is_empty() || (busy && !self.proxy_fresh)
+                        {
+                            "Ожидание"
+                        } else {
+                            &self.tg_status
+                        }
+                    ),
+                    207,
+                    true,
+                    false,
+                    0,
+                );
+                c.text(
+                    18,
+                    176,
+                    412,
+                    if desc.chars().count() > 47 { 14 } else { 16 },
+                    &desc,
+                    255,
+                    false,
+                    true,
+                    0,
+                );
+                if progress > 0 {
+                    prog(c, 18, 206, 412, progress)
+                } else {
+                    c.fill(18, 206, 412, 3, 44)
+                }
             }
             Setup => {
                 c.icon(24, 11, 32);
@@ -1344,7 +1421,8 @@ pub fn run(mode: &str) -> Result<()> {
             }
             if app.toast {
                 let mini = toast_canvas.get_or_insert_with(|| {
-                    let c = Canvas::new(418, 210);
+                    let (w, h) = Toast.size();
+                    let c = Canvas::new(w, h);
                     c.place(pop, true);
                     c
                 });
@@ -1418,6 +1496,7 @@ fn previews() {
     a.when = clock();
     a.frame = 1;
     a.reveal = Instant::now() - ms(800);
+    a.fresh_measurement = true;
     a.progress = 100;
     a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 16".into();
     a.tg_version = "v1.12.0 / актуально".into();
@@ -1584,6 +1663,7 @@ fn eye_history() {
     a.status = "Все тесты пройдены".into();
     a.progress = 100;
     a.reveal = Instant::now() - ms(800);
+    a.fresh_measurement = true;
     a.data = parse("FAKE TLS AUTO ALT4|3|21,20,19|60,55,50|28,27,26");
     a.when = "24.12 14:01:02".into();
     a.populate_history(&names, "", String::new());
@@ -1705,6 +1785,7 @@ fn layout_matrix() {
     a.alt = "FAKE TLS AUTO ALT4".into();
     a.profile.alt = format!("general ({})", a.alt);
     a.data=parse("ALT|10|122,153,149,201,125,133,109,263,150,129|166,188,153,161,156,139,145,194,163,170|61,62,70,59,61,65,58,60,67,61|502|312|544|332|335|366|272|231|599");
+    a.fresh_measurement = true;
     a.when = "24.12 16:04:51".into();
     a.reveal = Instant::now() - ms(900);
     a.progress = 100;
@@ -1827,4 +1908,29 @@ fn hero_stays_in_frame() {
             }
         }
     }
+}
+
+#[test]
+fn toast_sequence() {
+    let mut a = App::new(true);
+    a.look = Look::default();
+    a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 15".into();
+    let mut c = Canvas::scaled(448, 224, 1.);
+    a.apply("100\nALT · Все тесты пройдены\nALT|5|877,727,810,1197,658|769,569,909,701,696|125,114,108,124,107|1040|989");
+    assert!(a.fresh_measurement);
+    a.render(&mut c, Toast);
+    c.snap("toast-result");
+    for (state,name,fresh) in [
+("0\nОжидаю сеть…","wait",false),
+("13\nALT · Проверка · 2 из 5\nALT|2|877,727|769,569|125,114","progress",true),
+("30\nПодбор 17 из 24 · FAKE TLS AUTO ALT","switch",false),
+("100\nFAKE TLS AUTO ALT4 · Подбор завершён\nFAKE TLS AUTO ALT4|3|490,525,521|545,550,556|115,1153,479","final",true),
+("-1\nПроверка отменена","cancel",false)]{
+a.apply(state);
+assert_eq!(a.fresh_measurement,fresh);
+a.render(&mut c,Toast);
+assert_eq!(c.hit(415,18),"dismiss");
+assert_eq!(c.hit(300,170),"open");
+c.snap(&format!("toast-{name}"));
+}
 }
