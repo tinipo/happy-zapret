@@ -28,7 +28,7 @@ impl App {
                 menu,
                 if enabled { MF_STRING } else { MF_GRAYED },
                 cmd,
-                w(title).as_ptr(),
+                w(caption(title)).as_ptr(),
             );
         };
         let sep = || {
@@ -70,7 +70,7 @@ impl App {
         item(root, 1, "Открыть", true);
         item(root, 2, "Проверить соединение", can_run);
         item(root, 3, "Быстрый подбор · до 3 профилей", can_run);
-        item(root, 4, "Сравнить все профили…", can_run);
+        item(root, 4, "Полный подбор…", can_run);
         let list = CreatePopupMenu();
         for (i, p) in alts.iter().enumerate() {
             let name = short(p);
@@ -90,7 +90,7 @@ impl App {
                     MF_GRAYED
                 },
             list as usize,
-            w("Выбрать профиль").as_ptr(),
+            w("выбрать профиль").as_ptr(),
         );
         sep();
         item(root, 5, "Перезапустить zapret", can_run);
@@ -109,7 +109,7 @@ impl App {
                 root,
                 MF_POPUP | if can_run && running { 0 } else { MF_GRAYED },
                 durations as usize,
-                w("Приостановить zapret").as_ptr(),
+                w("приостановить zapret").as_ptr(),
             );
         }
         sep();

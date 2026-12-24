@@ -92,11 +92,13 @@ struct App {
     auto_update: bool,
     auto_pending: bool,
     glass: usize,
+    can_blur: bool,
     visible: bool,
     toast: bool,
     until: Option<Instant>,
     auto: bool,
     tg: bool,
+    tg_start: bool,
     installed: bool,
     choice: String,
     dirs: Vec<P>,
@@ -105,6 +107,7 @@ struct App {
     probing: Option<JoinHandle<diagnostics::Diagnostics>>,
     tails: bool,
     history_stamp: String,
+    pool: Pool,
     rows: Vec<(String, Series)>,
     offset: usize,
     fresh_measurement: bool,
@@ -119,6 +122,7 @@ struct App {
     hash: String,
     job: String,
     work: Option<JoinHandle<Result<()>>>,
+    revision: u64,
     tick: usize,
     frame: usize,
     release: Option<String>,
@@ -198,10 +202,14 @@ impl App {
                 );
                 usize::from(n == 0)
             });
-        let look = Look::load();
-        let art = match (setup, look.art) {
-            (true, _) | (_, 0) => Some(Art::load()),
-            (_, 2) => Some(Art::mask()),
+        let look = if setup {
+            Look::default()
+        } else {
+            Look::load(glass)
+        };
+        let art = match look.art {
+            0 => Some(Art::load()),
+            2 => Some(Art::mask()),
             _ => None,
         };
         let mut a = Self {
@@ -222,15 +230,18 @@ impl App {
             profile,
             art,
             glass,
+            can_blur: true,
             visible: true,
             toast: false,
             until: None,
             auto: startup().exists() || setup && !exe().exists(),
             tg: true,
+            tg_start: read(home().join("tg-start.txt")).trim() != "0",
             installed: false,
             choice,
             dirs,
             history_stamp: String::new(),
+            pool: Pool::default(),
             rows: vec![],
             selected: None,
             diag: Default::default(),
@@ -254,6 +265,7 @@ impl App {
             hash: String::new(),
             job: String::new(),
             work: None,
+            revision: 0,
             tick: 0,
             frame: 0,
             release: None,
@@ -276,6 +288,7 @@ impl App {
         a
     }
     fn apply(&mut self, s: &str) {
+        self.revision = self.revision.wrapping_add(1);
         let mut l = s.lines();
         self.progress = l.next().unwrap_or("0").parse().unwrap_or(0);
         self.status = l.next().unwrap_or("").into();
@@ -301,6 +314,7 @@ impl App {
         self.visible = true;
     }
     fn populate_history(&mut self, list: &[String], saved: &str, when: String) {
+        self.pool = Pool::load(list);
         self.selected = None;
         self.rows = list
             .iter()
@@ -335,6 +349,59 @@ impl App {
             )
         });
     }
+    fn bars(&self, c: &mut Canvas, i: usize, register: bool) {
+        let s = &self.data[i];
+        let x = 24 + 292 * i as i32;
+        let max_delay = self.data[..3]
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let bars = s.len() as i32;
+        for (j, &v) in s.iter().enumerate() {
+            let j = j as i32;
+            let xx = x + 158 + j * 112 / bars;
+            let dx = (j + 1) * 112 / bars - j * 112 / bars;
+            let h = bar_height(v, max_delay);
+            let h = if self.look.motion {
+                (h as f32
+                    * (self.reveal.elapsed().as_secs_f32() * 3.2 - j as f32 * 0.04).clamp(0., 1.))
+                    as i32
+            } else {
+                h
+            };
+            c.fill(xx, 293, dx - 3, 44, 22);
+
+            if v < 0 {
+                c.fill(xx, 334, dx - 3, 3, 95)
+            } else {
+                c.fill(xx, 337 - h, dx - 3, h, 238)
+            }
+            if register {
+                c.target(xx, 293, dx, 44, &format!("bar{i}:{v}"))
+            }
+        }
+    }
+    fn logo(&self, c: &mut Canvas, page: Page) {
+        if page == Compact {
+            self.stars(c, 15, 9, 29)
+        } else {
+            self.stars(c, 25, 9, 34)
+        }
+    }
+    fn refresh_logo(&self, c: &mut Canvas, page: Page) -> (i32, i32, i32, i32) {
+        let region = if page == Compact {
+            (7, 1, 43, 49)
+        } else {
+            (16, 1, 52, 53)
+        };
+        let (x, y, w, h) = region;
+        c.fill(x, y, w, h, 0);
+        self.logo(c, page);
+        region
+    }
     fn main_art(&self, c: &mut Canvas) {
         if self.look.art == 0 {
             self.art_at(c, 646, 68, 204)
@@ -358,11 +425,7 @@ impl App {
             Compact => self.art_at(c, 303, 58, 98),
             Settings => self.settings_art(c),
             Toast => self.art_at(c, 300, 42, 132),
-            Setup => {
-                if let Some(art) = &self.art {
-                    c.girl(art, 646, 68, self.frame, 204)
-                }
-            }
+            Setup => self.main_art(c),
             _ => unreachable!(),
         }
         region
@@ -379,23 +442,22 @@ impl App {
         let g = grade(&self.data);
         if page != Toast {
             let close_x = page.size().0 - 65;
-            c.button(close_x - 44, 6, 40, 40, "─", "min", 2);
+            c.window_button(close_x - 44, 6, 40, "min");
             if page.returns_back() {
-                c.button(close_x, 6, 40, 40, "", "close", 2);
-                c.text(close_x, 12, 40, 21, "←", 255, false, true, 1);
+                c.window_button(close_x, 6, 40, "back");
             } else {
-                c.button(close_x, 6, 40, 40, "╳", "close", 2)
+                c.window_button(close_x, 6, 40, "close")
             }
         }
         match page {
             Compact => self.compact_view(c),
             Settings => self.appearance(c),
             Main => {
-                self.stars(c, 25, 9, 34);
+                self.logo(c, page);
                 c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
                 c.text(229, 17, 85, 14, &format!("v{VERSION}"), 187, true, false, 0);
-                c.button(482, 9, 164, 34, "Выбрать папку…", "folders", 2);
-                c.button(664, 9, 119, 34, "Настройки", "settings", 2);
+                c.button(482, 6, 164, 40, "Выбрать папку…", "folders", 2);
+                c.button(658, 6, 133, 40, "Настройки", "settings", 2);
 
                 c.fill(24, 55, 864, 1, 80);
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
@@ -456,28 +518,11 @@ impl App {
                         c.t(x, y, 13, 14, "+")
                     }
                 }
-                let max_delay = self.data[..3]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
                 for (i, s) in self.data[..3].iter().enumerate() {
                     let x = 24 + 292 * i as i32;
                     c.fill(x, 248, 280, 136, 12);
                     c.fill(x, 248, 280, 1, 100);
-                    c.text(
-                        x + 11,
-                        257,
-                        127,
-                        15,
-                        &SERVICES[i].to_uppercase(),
-                        255,
-                        true,
-                        true,
-                        0,
-                    );
+                    c.text(x + 11, 257, 127, 15, SERVICES[i], 255, true, true, 0);
                     c.text(
                         x + 197,
                         258,
@@ -525,28 +570,7 @@ impl App {
                         false,
                         0,
                     );
-                    let bars = s.len() as i32;
-                    for (j, &v) in s.iter().enumerate() {
-                        let j = j as i32;
-                        let xx = x + 158 + j * 112 / bars;
-                        let dx = (j + 1) * 112 / bars - j * 112 / bars;
-                        let h = bar_height(v, max_delay);
-                        let h = if self.look.motion {
-                            (h as f32
-                                * (self.reveal.elapsed().as_secs_f32() * 3.2 - j as f32 * 0.04)
-                                    .clamp(0., 1.)) as i32
-                        } else {
-                            h
-                        };
-                        c.fill(xx, 293, dx - 3, 44, 22);
-
-                        if v < 0 {
-                            c.fill(xx, 334, dx - 3, 3, 95)
-                        } else {
-                            c.fill(xx, 337 - h, dx - 3, h, 238)
-                        }
-                        c.target(xx, 293, dx, 44, &format!("bar{i}:{v}"))
-                    }
+                    self.bars(c, i, true);
                 }
                 c.fill(24, 396, 864, 48, 13);
                 c.text(42, 400, 180, 15, "TGWSPROXY", 255, true, true, 0);
@@ -605,7 +629,7 @@ impl App {
                 if busy {
                     c.button(314, 512, 284, 42, "Отменить", "cancel", 0)
                 } else {
-                    c.button(314, 512, 232, 42, "Подобрать профиль", "scan", 0);
+                    c.button(314, 512, 228, 42, "Подобрать профиль", "scan", 0);
                     c.button(554, 512, 44, 42, "", "history", 0);
                     for i in -12i32..=12 {
                         let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
@@ -626,22 +650,22 @@ impl App {
                     if busy { "" } else { "updates" },
                     0,
                 );
-                c.button(
-                    15,
-                    561,
-                    141,
-                    39,
-                    if self.auto {
-                        "[×]  Автозапуск"
-                    } else {
-                        "[ ]  Автозапуск"
-                    },
-                    "auto",
-                    2,
-                );
-                c.button(227, 561, 95, 39, "Журнал ↗", "log", 2);
-                c.button(416, 561, 142, 39, "Папка zapret ↗", "root", 2);
-                c.button(696, 561, 202, 39, "Убрать старые сборки", "clean", 2);
+                let auto = if self.auto {
+                    "[×]  автозапуск"
+                } else {
+                    "[ ]  автозапуск"
+                };
+                for (i, (label, id)) in [
+                    (auto, "auto"),
+                    ("журнал ↗", "log"),
+                    ("папка zapret ↗", "root"),
+                    ("clear pool", "clear_pool"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    c.button(24 + 219 * i as i32, 561, 207, 39, label, id, 2);
+                }
             }
             Toast => {
                 let (w, h) = Toast.size();
@@ -705,7 +729,7 @@ impl App {
                     format!("{progress}%")
                 };
                 c.text(222, 9, 165, 15, &pct, 245, true, true, 2);
-                c.button(397, 2, 40, 34, "╳", "dismiss", 2);
+                c.window_button(397, 2, 34, "dismiss");
                 c.fill(18, 39, 412, 1, 77);
                 c.text(18, 46, 279, 20, name, 255, true, true, 0);
                 self.art_at(c, 300, 42, 132);
@@ -769,9 +793,19 @@ impl App {
                 }
             }
             Setup => {
-                c.icon(24, 11, 32);
-                c.text(67, 15, 173, 17, NAME, 255, true, true, 0);
-                c.t(636, 17, 168, 14, &format!("SETUP  /  {VERSION}"));
+                self.logo(c, page);
+                c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
+                c.text(
+                    229,
+                    17,
+                    192,
+                    14,
+                    &format!("setup  /  v{VERSION}"),
+                    187,
+                    true,
+                    false,
+                    0,
+                );
                 c.fill(24, 55, 864, 1, 80);
                 let upgrade = exe().exists();
                 let verb = if !upgrade {
@@ -803,9 +837,7 @@ impl App {
                 for (i, t) in lines.iter().enumerate() {
                     c.label(27, 154 + i as i32 * 21, 503, 15, t)
                 }
-                if let Some(art) = &self.art {
-                    c.girl(art, 646, 68, self.frame, 204);
-                }
+                self.main_art(c);
                 for x in [612, 876] {
                     for y in [56, 226] {
                         c.t(x, y, 14, 14, "+")
@@ -854,11 +886,16 @@ impl App {
                     if exists { "" } else { "proxy" },
                     0,
                 );
-                c.label(27,406,864,14,"Установка в Program Files. Windows запросит права для настройки двух задач запуска");
-                c.label(27, 427, 864, 14, "и подбора профиля.");
-                c.label(27, 467, 864, 14, &self.status);
+                c.label(
+                    24,
+                    406,
+                    864,
+                    14,
+                    "windows запросит права администратора для установки и настройки задач.",
+                );
+                c.label(24, 467, 864, 14, &self.status);
                 prog(c, 24, 505, 864, n);
-                c.t(27, 556, 230, 13, "WINDOWS x64");
+                c.t(24, 553, 230, 13, "WINDOWS x64");
                 c.button(
                     578,
                     542,
@@ -963,9 +1000,9 @@ impl App {
             Table => {
                 self.views(c, Table);
                 c.button(
-                    455,
-                    11,
-                    132,
+                    450,
+                    10,
+                    130,
                     36,
                     if self.tails {
                         "P95  ⇄"
@@ -982,9 +1019,10 @@ impl App {
                     (self.offset + PROFILE_ROWS).min(self.rows.len()),
                     self.rows.len()
                 );
-                let xs = [34, 235, 331, 427, 536, 624, 708, 792];
+                let xs = [34, 205, 356, 434, 512, 600, 667, 735, 818];
                 for (x, t) in xs.into_iter().zip([
                     "Профиль",
+                    "hidden pool",
                     "YouTube",
                     "Discord",
                     "Cloudflare",
@@ -993,7 +1031,7 @@ impl App {
                     "Из 100",
                     "Выбор",
                 ]) {
-                    c.text(x, 95, 98, 14, t, 207, true, false, 0)
+                    c.text(x, 95, 96, 13, t, 207, true, false, 0)
                 }
                 for (i, (a, s)) in self
                     .rows
@@ -1028,14 +1066,26 @@ impl App {
                             7
                         },
                     );
-                    if !s[0].is_empty() {
-                        c.target(24, y, 864, 33, &format!("row{i}"));
+                    let badge = self.pool.badge(a);
+                    c.text(
+                        xs[1],
+                        y + 7,
+                        146,
+                        13,
+                        badge.as_deref().unwrap_or("—"),
+                        if badge.is_some() { 248 } else { 110 },
+                        true,
+                        false,
+                        0,
+                    );
+                    if !s[0].is_empty() || badge.is_some() {
+                        c.target(24, y, 766, 33, &format!("row{i}"));
                     }
                     c.t(
                         34,
                         y + 6,
-                        197,
-                        if a.len() > 16 { 13 } else { 15 },
+                        168,
+                        if a.len() > 16 { 12 } else { 14 },
                         &format!(
                             "{a}{}{}",
                             if s[0].len() == 10 { " ★" } else { "" },
@@ -1043,14 +1093,32 @@ impl App {
                         ),
                     );
                     if s[0].is_empty() {
-                        c.text(235, y + 6, 200, 15, "not tested", 170, true, false, 0);
+                        c.text(
+                            xs[2],
+                            y + 6,
+                            200,
+                            15,
+                            if self.pool.contains(a) {
+                                if self.pool.skipped(a) {
+                                    "пропущен"
+                                } else {
+                                    "не запущен"
+                                }
+                            } else {
+                                "not tested"
+                            },
+                            170,
+                            true,
+                            false,
+                            0,
+                        );
                     } else {
                         for j in 0..3 {
                             c.t(
-                                xs[1 + j],
+                                xs[2 + j],
                                 y + 6,
-                                100,
-                                15,
+                                76,
+                                14,
                                 &format!(
                                     "{}{}",
                                     val(if self.tails { p95(&s[j]) } else { med(&s[j]) }),
@@ -1058,24 +1126,28 @@ impl App {
                                 ),
                             )
                         }
-                        c.t(536, y + 6, 76, 15, &val(delta(&s[2], true)));
-                        c.t(624, y + 6, 85, 15, &stability(s));
-                        c.t(708, y + 6, 60, 15, &val(quality(s)));
+                        c.t(xs[5], y + 6, 64, 14, &val(delta(&s[2], true)));
+                        c.t(xs[6], y + 6, 65, 14, &stability(s));
+                        c.t(xs[7], y + 6, 48, 14, &val(quality(s)));
                     }
                     let pick = format!("pick{i}");
                     c.button(
-                        783,
+                        790,
                         y + 2,
-                        99,
+                        92,
                         29,
                         if active {
                             "Активен"
-                        } else if s[0].is_empty() {
+                        } else if s[0].is_empty() && !self.pool.contains(a) {
                             "—"
                         } else {
                             "Выбрать"
                         },
-                        if active || s[0].is_empty() { "" } else { &pick },
+                        if active || (s[0].is_empty() && !self.pool.contains(a)) {
+                            ""
+                        } else {
+                            &pick
+                        },
                         if i == 0 { 1 } else { 2 },
                     )
                 }
@@ -1088,15 +1160,15 @@ impl App {
                         c.button(842, 62, 46, 26, "↓", "nextrows", 0);
                     }
                 }
-                c.label(24,534,864,13,"★ Финалист   ·   ! Есть ошибки   ·   Колесо мыши — прокрутка   ·   Нажмите на строку для подробностей.");
+                c.label(24,527,864,13,"★ Финалист   ·   ! Есть ошибки   ·   Колесо мыши — прокрутка   ·   Нажмите на строку для подробностей.");
                 c.label(
                     24,
-                    566,
+                    559,
                     505,
                     14,
                     &format!("При закрытии останется {}", short(&self.profile.alt)),
                 );
-                c.button(704, 560, 184, 34, "Оставить текущий", "close", 0)
+                c.button(681, 550, 207, 38, "Оставить текущий", "close", 0)
             }
         }
     }
@@ -1245,10 +1317,13 @@ pub fn run(mode: &str) -> Result<()> {
         app.visible = setup || !matches!(mode, "/startup" | "/traycheck" | "/menu" | "/resume");
         let mut page = app.page;
         let mut minimized_since = None;
+        let mut painted = None;
         let mut painted_second = None;
+        let mut growing = false;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
-        let mut style = 99;
+        let mut main_surface = Surface::default();
+        let mut toast_surface = Surface::default();
         let mut last_toast = None;
         let mut shown = false;
         let animation_start = Instant::now();
@@ -1277,6 +1352,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut idle = 0;
         let mut net_waits = 0;
         let mut resume_requested = false;
+        let mut slider = None;
         let mut drag = Drag::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let is_pop = msg.hwnd == pop;
@@ -1291,7 +1367,7 @@ pub fn run(mode: &str) -> Result<()> {
                         } else {
                             start = None;
                             if pause_state() == 0 {
-                                app.launch("check")
+                                app.launch_with_proxy("check", app.tg_start)
                             } else {
                                 app.toast = false;
                             }
@@ -1334,24 +1410,53 @@ pub fn run(mode: &str) -> Result<()> {
                     }) else {
                         continue;
                     };
-                    let hit =
-                        canvas.hit(msg.lParam as i16 as i32, (msg.lParam >> 16) as i16 as i32);
-                    let hand = !hit.is_empty();
-                    SetCursor(LoadCursorW(
-                        null_mut(),
-                        if hand { IDC_HAND } else { IDC_ARROW },
-                    ));
-                    if msg.message == WM_LBUTTONDOWN && !hand && !is_pop {
-                        drag.begin(h, msg.pt);
+                    let x = msg.lParam as i16 as i32;
+                    let hit = canvas.hit(x, (msg.lParam >> 16) as i16 as i32);
+                    if !is_pop
+                        && msg.message == WM_LBUTTONDOWN
+                        && app.work.is_none()
+                        && matches!(hit.as_str(), "trans" | "strength")
+                    {
+                        SetCapture(h);
+                        slider = Some(hit == "strength");
+                    }
+                    if let Some(strength) = slider {
+                        let captured = GetCapture() == h;
+                        if captured && app.page == Settings {
+                            if strength {
+                                app.look.blur = canvas.slider(x, 100) as usize
+                            } else {
+                                app.look.opacity = 100 - canvas.slider(x, 95)
+                            }
+                        }
+                        if !captured || msg.message == WM_LBUTTONUP || msg.wParam & 1 == 0 {
+                            slider = None;
+                            if captured {
+                                ReleaseCapture();
+                            }
+                            if let Err(e) = app.look.save() {
+                                alert(&e.to_string());
+                            }
+                        }
                         canvas.hot.clear();
-                        continue;
+                    } else {
+                        let hand = !hit.is_empty();
+                        SetCursor(LoadCursorW(
+                            null_mut(),
+                            if hand { IDC_HAND } else { IDC_ARROW },
+                        ));
+                        if msg.message == WM_LBUTTONDOWN && !hand && !is_pop {
+                            drag.begin(h, msg.pt);
+                            canvas.hot.clear();
+                            continue;
+                        }
+                        if msg.message == WM_LBUTTONUP {
+                            id = hit.clone()
+                        } else if canvas.hot == hit {
+                            continue;
+                        }
+                        canvas.hot = hit;
                     }
-                    if msg.message == WM_LBUTTONUP {
-                        id = hit.clone()
-                    } else if canvas.hot == hit {
-                        continue;
-                    }
-                    canvas.hot = hit;
                 }
                 WM_MOUSEWHEEL => {
                     let max = match page {
@@ -1443,38 +1548,63 @@ pub fn run(mode: &str) -> Result<()> {
                 };
             }
 
-            if style != app.glass * 3 + app.look.blur {
-                style = app.glass * 3 + app.look.blur;
-                glass(h, app.glass, app.look.blur);
-                glass(pop, app.glass, app.look.blur)
-            }
+            let blur = if app.glass == 0 { app.look.blur } else { 0 };
             if app.visible {
                 if drawable {
+                    let surface = main_surface.target(h, blur, 255);
+                    app.can_blur = main_surface.available();
                     minimized_since = None;
                     let stamp = clock();
-                    let idle_main = matches!(app.page, Main | Settings | Compact | Setup)
-                        && app.reveal.elapsed() >= ms(500)
-                        && app.release.is_none()
-                        && app.work.is_none()
-                        && !app.toast;
-                    let partial = idle_main
+                    let key = (
+                        app.page,
+                        app.revision,
+                        app.work.is_some(),
+                        app.release.is_some(),
+                    );
+                    let partial = matches!(app.page, Main | Compact | Setup | Settings)
                         && msg.message == WM_TIMER
                         && msg.hwnd == h
                         && msg.wParam == 1
-                        && painted_second.as_ref() == Some(&stamp)
+                        && painted == Some(key)
+                        && painted_second.is_some()
                         && main_canvas.is_some()
                         && page == app.page;
                     let c = app.page.canvas(h, &mut page, &mut main_canvas);
                     if partial {
                         if app.look.motion {
-                            let region = app.refresh_art(c, page);
-                            c.show_art(h, app.alpha(), region);
+                            if app.work.is_some() && matches!(page, Main | Compact | Setup) {
+                                let area = app.refresh_logo(c, page);
+                                c.show_art(surface, app.alpha(), area);
+                            }
+                            if (page != Main || app.release.is_none())
+                                && matches!(app.look.art, 0 | 1)
+                            {
+                                let area = app.refresh_art(c, page);
+                                c.show_art(surface, app.alpha(), area);
+                            }
+                            if growing && page == Main {
+                                for i in 0..3 {
+                                    app.bars(c, i, false);
+                                    c.show_art(
+                                        surface,
+                                        app.alpha(),
+                                        (182 + 292 * i as i32, 293, 112, 44),
+                                    );
+                                }
+                            }
+                        }
+                        if page == Main && painted_second.as_ref() != Some(&stamp) {
+                            c.fill(438, 70, 96, 24, 0);
+                            c.t(440, 72, 92, 14, &stamp[6..]);
+                            c.show_art(surface, app.alpha(), (438, 70, 96, 24));
                         }
                     } else {
                         app.render(c, page);
-                        c.show(h, app.alpha(), 255);
+                        c.show(surface, app.alpha(), 255);
                     }
-                    painted_second = idle_main.then_some(stamp);
+                    growing = app.reveal.elapsed() < ms(500);
+                    painted = Some(key);
+                    painted_second = Some(stamp);
                 } else {
                     painted_second = None;
                     if minimized_since.get_or_insert_with(Instant::now).elapsed() >= ms(5000) {
@@ -1510,6 +1640,7 @@ pub fn run(mode: &str) -> Result<()> {
                 } else {
                     255
                 };
+                let surface = toast_surface.target(pop, blur, fade);
                 let key = (
                     app.status.clone(),
                     app.progress,
@@ -1529,11 +1660,11 @@ pub fn run(mode: &str) -> Result<()> {
                 if fade == 255 && msg.message == WM_TIMER && last_toast.as_ref() == Some(&key) {
                     if app.look.motion {
                         let region = app.refresh_art(mini, Toast);
-                        mini.show_art(pop, app.alpha(), region);
+                        mini.show_art(surface, app.alpha(), region);
                     }
                 } else {
                     app.render(mini, Toast);
-                    mini.show(pop, app.alpha(), fade);
+                    mini.show(surface, app.alpha(), fade);
                 }
                 last_toast = Some(key);
                 if IsWindowVisible(pop) == 0 {
@@ -1546,6 +1677,8 @@ pub fn run(mode: &str) -> Result<()> {
                 ShowWindow(pop, SW_HIDE);
             }
         }
+        drop(toast_surface);
+        drop(main_surface);
         DestroyWindow(pop);
         DestroyWindow(h);
         Ok(())
@@ -1588,7 +1721,24 @@ fn previews() {
         a.alt = name.clone();
         a.data = data.clone();
     }
+    // Demo history is isolated from the installed profile and persisted queue.
+    a.pool = Pool::example();
+    a.rows.retain(|(n, _)| !a.pool.contains(n));
+    let bad = parse("ALT8|2|-1,-1|-1,-1|-1,-1|-1|-1|-1|-1|-1|-1|-1|-1|-1");
+    let at = 8.min(a.rows.len());
+    a.rows.splice(
+        at..at,
+        [
+            ("ALT8".into(), bad.clone()),
+            ("SIMPLE FAKE ALT".into(), Series::default()),
+            ("FAKE TLS AUTO ALT".into(), bad),
+        ],
+    );
+    a.profile.alt = format!("general ({})", a.alt);
+    a.history_stamp = "последнее сравнение   /   24.12 16:04:51".into();
+    a.choice = r"C:\Program Files\happy zapret\zapret".into();
     a.look = Look::default();
+    a.art_time = 0.45;
     a.when = clock();
     a.frame = 1;
     a.reveal = Instant::now() - ms(800);
@@ -1626,6 +1776,8 @@ fn previews() {
             a.offset = 0;
         }
         if page == Main {
+            a.look.art = 0;
+            a.art = Some(Art::load());
             for frame in 0..8 {
                 a.frame = frame;
                 a.render(&mut c, page);
@@ -1645,14 +1797,14 @@ fn previews() {
             c.snap("mask");
             a.art = orig;
             a.frame = 1;
-            a.look.art = 0;
+            a.look.art = 1;
         }
         if matches!(page, Main | Compact | Toast | Settings) {
             a.look.art = 1;
             a.art_time = 0.45;
             a.render(&mut c, page);
             c.snap(&format!("stars-{name}"));
-            a.look.art = 0;
+            a.look.art = 1;
         }
         if page == Main {
             a.release = Some("v2.4".into());
@@ -1914,7 +2066,21 @@ fn layout_matrix() {
                 c.hits.iter().filter(|(_, key)| key == "min").count(),
                 usize::from(page != Toast)
             );
-            for (r, id) in &c.hits {
+            for (i, (r, id)) in c.hits.iter().enumerate() {
+                if id != "open" {
+                    for (other, key) in &c.hits[..i] {
+                        if key == "open" {
+                            continue;
+                        }
+                        assert!(
+                            r.right <= other.left
+                                || other.right <= r.left
+                                || r.top >= other.bottom
+                                || other.top >= r.bottom,
+                            "overlap {id} {key} {scale}"
+                        );
+                    }
+                }
                 assert!(
                     r.left >= 0
                         && r.top >= 0
@@ -2121,6 +2287,234 @@ fn partial_matches_full() {
                         }
                         panic!("{name} scale {scale} kind {kind} frame {f} at {x},{y}")
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn backdrop_lab() {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let bg = create("HappyLab.Pattern", true);
+        let h = create("HappyLab.Surface", false);
+        let mut pattern = Canvas::scaled(400, 300, 1.);
+        pattern.start();
+        for x in 0..400 {
+            if x < 150 || (x >= 200 && x < 300 && (x / 5) % 2 == 0) {
+                pattern.fill(x, 0, 1, 300, 255)
+            }
+        }
+        SetWindowPos(bg, HWND_TOPMOST, 160, 160, 400, 300, SWP_NOACTIVATE);
+        pattern.show(bg, 255, 255);
+        ShowWindow(bg, SW_SHOWNOACTIVATE);
+        let mut c = Canvas::scaled(340, 240, 1.);
+        c.start();
+        SetWindowPos(h, HWND_TOPMOST, 190, 190, 340, 240, SWP_NOACTIVATE);
+        windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
+        c.fill(284, 25, 30, 165, 255);
+        let mut b = Surface::default();
+        for (mode, blur) in [
+            (15, 0),
+            (15, 30),
+            (15, 70),
+            (15, 95),
+            (15, 100),
+            (15, 0),
+            (60, 100),
+        ] {
+            let child = b.target(h, blur, 255);
+            assert!(b.available());
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            for _ in 0..12 {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&m);
+                }
+                c.show(child, mode * 255 / 100, 255);
+                thread::sleep(ms(50));
+            }
+            let dc = GetDC(null_mut());
+            let pixels = (0..32)
+                .map(|i| GetPixel(dc, 205 + i * 10, 280) & 255)
+                .collect::<Vec<_>>();
+            ReleaseDC(null_mut(), dc);
+            println!("mode {mode}/{blur} {pixels:?}");
+            assert!(pixels[28] > 245, "foreground faded");
+            assert!(
+                pixels[0].abs_diff(255 - mode * 255 / 100) < 6,
+                "wrong transparency"
+            );
+            assert_eq!(
+                WindowFromPoint(POINT { x: 260, y: 280 }),
+                h,
+                "mouse input blocked"
+            );
+            if blur == 100 {
+                assert!(pixels[0] > pixels[31] + 15, "flat fill instead of backdrop");
+                assert!(
+                    pixels[8..14].windows(2).all(|p| p[0].abs_diff(p[1]) < 40),
+                    "background edge not blurred"
+                );
+            }
+        }
+
+        // Recreate the old 95% opacity blend and compare it with variable blur.
+        pattern.start();
+        for y in (0..280).step_by(24) {
+            pattern.t(36, y, 330, 16, "happy zapret   проверка соединения");
+        }
+        pattern.show(bg, 255, 255);
+        let mut sample = Canvas::scaled(320, 400, 1.);
+        for (i, (strength, fade, title)) in [
+            (0, 255, "без размытия"),
+            (30, 242, "раньше · 95%"),
+            (70, 255, "сейчас · 70%"),
+            (95, 255, "сейчас · 95%"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.start();
+
+            let child = b.target(h, strength, fade);
+            for _ in 0..10 {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&m);
+                }
+                c.show(child, 89, 255);
+                thread::sleep(ms(50));
+            }
+            let dc = GetDC(null_mut());
+            sample.capture_strip(dc, i as i32 * 100);
+            sample.fill(0, i as i32 * 100, 320, 24, 28);
+            sample.t(8, i as i32 * 100 + 3, 300, 15, title);
+            ReleaseDC(null_mut(), dc);
+        }
+        let bytes = sample.pixels();
+        for i in 0..4 {
+            let area = &bytes[320 * (100 * i + 30)..320 * (100 * i + 95)];
+            let edge = area
+                .chunks_exact(320)
+                .flat_map(|row| row[15..305].windows(2))
+                .map(|p| p[0].abs_diff(p[1]))
+                .max()
+                .unwrap();
+            println!("text {i} max step {edge}");
+            if i >= 2 {
+                assert!(edge < 5, "sharp text leaking through blur");
+            }
+        }
+        png::Encoder::new(fs::File::create("target/blur.png").unwrap(), 320, 400)
+            .write_header()
+            .unwrap()
+            .write_image_data(&bytes)
+            .unwrap();
+        drop(b);
+        DestroyWindow(h);
+        DestroyWindow(bg);
+    }
+}
+
+#[test]
+fn stars_default_and_setup() {
+    assert_eq!(Look::parse("").art, 1);
+    assert_eq!(Look::parse("15 3 0 0 1").blur, 65);
+    assert_eq!(Look::parse("15 75 0 0 1").opacity, 15);
+    assert_eq!(Look::parse("15 75 0 0 1").blur, 75);
+    for scale in [1., 1.25, 1.5, 2.] {
+        let c = Canvas::scaled(912, 608, scale);
+        assert_eq!(c.slider(0, 95), 0);
+        assert_eq!(c.slider((234. * scale) as i32, 100), 50);
+        assert_eq!(c.slider(990, 95), 95);
+    }
+    for kind in 0..4 {
+        let saved = Look::parse(&format!("35 1 {kind} 0 0"));
+        assert_eq!(saved.art, kind);
+        assert!(!saved.motion);
+    }
+    let mut setup = App::new(true);
+    assert_eq!(Setup.size(), Main.size());
+    assert_eq!(setup.look.art, 1);
+    assert!(setup.art.is_none());
+    let mut c = Canvas::scaled(912, 608, 1.);
+    let mut frames = std::collections::HashSet::new();
+    for step in 0..15 {
+        setup.art_time = step as f64 / 10.;
+        c.start();
+        setup.refresh_art(&mut c, Setup);
+        let frame = c.pixels();
+        c.start();
+        setup.refresh_art(&mut c, Main);
+        assert!(frame == c.pixels());
+        frames.insert(frame);
+    }
+    assert!(frames.len() >= 12);
+}
+
+#[test]
+fn legacy_appearance_and_explicit_zero() {
+    for (text, glass, expected) in [
+        ("90 0 1 0 1", 0, (40, 75)),
+        ("90 0 1 0 1 v2", 0, (90, 0)),
+        ("90 0 1 0 1", 2, (90, 0)),
+        ("42 1 1 0 1", 0, (40, 75)),
+        ("", 0, (40, 75)),
+    ] {
+        let l = Look::from_saved(text, glass);
+        assert_eq!((l.opacity, l.blur), expected);
+    }
+}
+#[test]
+fn header_alignment_and_orbit() {
+    let mut a = App::new(true);
+    a.look = Look::default();
+    a.work = Some(thread::spawn(|| Ok(())));
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut b = Canvas::scaled(100, 52, scale);
+        b.start();
+        b.window_button(0, 6, 40, "min");
+        b.window_button(44, 6, 40, "back");
+        let pixels = b.pixels();
+        let center = |left: bool| {
+            let mut rows = pixels
+                .chunks((100. * scale) as usize)
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.iter()
+                        .enumerate()
+                        .any(|(x, v)| (x < (42. * scale) as usize) == left && *v > 0)
+                })
+                .map(|(y, _)| y);
+            rows.next().unwrap() + rows.last().unwrap()
+        };
+        assert_eq!(center(true), center(false));
+        for p in [Main, Setup, Compact] {
+            let (w, h) = p.size();
+            let mut c = Canvas::scaled(w, h, scale);
+            let mut full = Canvas::scaled(w, h, scale);
+            a.render(&mut c, p);
+            for tick in 1..=16 {
+                a.tick = tick;
+                a.refresh_logo(&mut c, p);
+                a.render(&mut full, p);
+                let width = (w as f64 * scale).round() as usize;
+                let limit = width * (54. * scale) as usize;
+                if let Some(i) = c
+                    .pixels()
+                    .iter()
+                    .zip(full.pixels())
+                    .take(limit)
+                    .position(|(x, y)| *x != y)
+                {
+                    panic!(
+                        "width {w} scale {scale} tick {tick} mismatch at {},{}",
+                        i % width,
+                        i / width
+                    );
                 }
             }
         }

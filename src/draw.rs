@@ -84,6 +84,11 @@ impl Canvas {
         self.hits.clear();
         unsafe { std::ptr::write_bytes(self.bits, 0, (self.width * self.height) as usize) }
     }
+    pub fn slider(&self, x: i32, limit: u32) -> u32 {
+        let width = (self.z(305) - self.z(163)).max(1);
+        let dx = (x - self.z(163)).clamp(0, width) as u32;
+        ((dx * (limit / 5) + width as u32 / 2) / width as u32) * 5
+    }
     pub fn hit(&self, x: i32, y: i32) -> String {
         self.hits
             .iter()
@@ -155,7 +160,7 @@ impl Canvas {
             });
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, gray(color));
-            let mut b = w(t);
+            let mut b = w(caption(t));
             DrawTextW(
                 self.dc,
                 b.as_mut_ptr(),
@@ -205,6 +210,50 @@ impl Canvas {
             true,
             DT_CENTER,
         )
+    }
+    // Draw both controls with the same stroke width regardless of font substitution.
+    pub fn window_button(&mut self, x: i32, y: i32, height: i32, id: &str) {
+        self.button(
+            x,
+            y,
+            40,
+            height,
+            "",
+            if id == "back" { "close" } else { id },
+            2,
+        );
+        let half = self.z(6).max(3);
+        let cx = self.z(x + 20);
+        let cy = self.z(y + height / 2);
+        let r = self.scale as f32 * 0.85;
+        unsafe {
+            GdiFlush();
+            for j in -half..half + if id == "back" { 0 } else { 1 } {
+                for i in -half..=half {
+                    let distance = if matches!(id, "min" | "back") {
+                        let shaft = (j as f32 + 0.5).abs();
+                        if id == "back" && i <= 0 {
+                            shaft.min(
+                                ((i + half) as f32 - shaft).abs() * std::f32::consts::FRAC_1_SQRT_2,
+                            )
+                        } else {
+                            shaft
+                        }
+                    } else {
+                        (i.abs() - j.abs()).abs() as f32 * std::f32::consts::FRAC_1_SQRT_2
+                    };
+                    let coverage = (r + 0.5 - distance).clamp(0., 1.);
+                    if coverage > 0.
+                        && (0..self.width).contains(&(cx + i))
+                        && (0..self.height).contains(&(cy + j))
+                    {
+                        let pixel = self.bits.add(((cy + j) * self.width + cx + i) as usize);
+                        let v = (*pixel & 255) as f32;
+                        *pixel = gray((v + (255. - v) * coverage) as u32);
+                    }
+                }
+            }
+        }
     }
     pub fn icon(&self, x: i32, y: i32, n: i32) {
         unsafe {
@@ -381,50 +430,153 @@ impl Drop for Canvas {
         }
     }
 }
-#[repr(C)]
-struct Attr {
-    key: i32,
-    p: *mut i32,
-    size: usize,
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(h: HWND, key: u32, value: *const i32, size: u32) -> i32;
+    fn DwmExtendFrameIntoClientArea(h: HWND, margins: *const [i32; 4]) -> i32;
 }
-pub fn glass(h: HWND, mode: usize, blur: usize) {
-    unsafe {
-        use windows_sys::Win32::System::LibraryLoader::*;
-        if let Some(f) = GetProcAddress(
-            GetModuleHandleW(w("user32.dll").as_ptr()),
-            c"SetWindowCompositionAttribute".as_ptr().cast(),
-        ) {
-            let set: unsafe extern "system" fn(HWND, *mut Attr) -> i32 = std::mem::transmute(f);
-            let mut a: [i32; 4] = if mode != 0 || blur == 0 {
-                [0; 4]
-            } else if blur == 1 {
-                [3, 0, 0, 0]
-            } else {
-                [4, 0, 0x50000000, 0]
-            };
-            let ok = set(
-                h,
-                &mut Attr {
-                    key: 19,
-                    p: a.as_mut_ptr(),
-                    size: 16,
-                },
-            );
-            if ok == 0 && a[0] == 4 {
-                a[0] = 3;
-                set(
-                    h,
-                    &mut Attr {
-                        key: 19,
-                        p: a.as_mut_ptr(),
-                        size: 16,
-                    },
-                );
-            }
-        }
+unsafe fn layered(h: HWND, enabled: bool) {
+    let flags = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    let next = if enabled {
+        flags | WS_EX_LAYERED
+    } else {
+        flags & !WS_EX_LAYERED
+    };
+    if next != flags {
+        SetWindowLongW(h, GWL_EXSTYLE, next as i32);
+        SetWindowPos(
+            h,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
     }
 }
+use windows::{
+    core::Interface,
+    Win32::System::WinRT::{
+        Composition::ICompositorDesktopInterop, CreateDispatcherQueueController,
+        DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+    },
+    UI::Composition::{Compositor, Desktop::DesktopWindowTarget, SpriteVisual},
+};
 
+#[path = "blur.rs"]
+mod blur;
+struct Backdrop {
+    effect: Option<windows::UI::Composition::CompositionEffectBrush>,
+    child: HWND,
+    visual: SpriteVisual,
+    _target: DesktopWindowTarget,
+    _compositor: Compositor,
+    _queue: Option<windows::System::DispatcherQueueController>,
+}
+impl Backdrop {
+    unsafe fn attach(h: HWND) -> Result<Self> {
+        const HOST_BACKDROP: i32 = 17;
+        windows::core::HRESULT(DwmSetWindowAttribute(h, HOST_BACKDROP as u32, &1, 4)).ok()?;
+        let queue = if windows::System::DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            Some(CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?)
+        };
+        let comp = Compositor::new()?;
+        let interop: ICompositorDesktopInterop = comp.cast()?;
+        layered(h, false);
+        windows::core::HRESULT(DwmExtendFrameIntoClientArea(h, &[-1; 4])).ok()?;
+        // A live switch from layered glass can leave its last bitmap in
+        // the redirected parent. Clear that alpha before attaching the child.
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r);
+        let dc = GetDC(h);
+        PatBlt(dc, 0, 0, r.right, r.bottom, BLACKNESS);
+        ReleaseDC(h, dc);
+        let target =
+            interop.CreateDesktopWindowTarget(windows::Win32::Foundation::HWND(h), false)?;
+        let visual = comp.CreateSpriteVisual()?;
+        visual.SetRelativeSizeAdjustment(windows_numerics::Vector2 { X: 1., Y: 1. })?;
+        let host = comp.CreateHostBackdropBrush()?;
+        let effect = blur::create(&comp, &host).ok();
+        if let Some(brush) = &effect {
+            visual.SetBrush(brush)?;
+        } else {
+            visual.SetBrush(&host)?;
+        }
+        visual.SetOpacity(0.)?;
+        target.SetRoot(&visual)?;
+        // Mouse input, capture, keyboard and taskbar identity stay on the parent.
+        let child = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            w("STATIC").as_ptr(),
+            null(),
+            WS_VISIBLE | WS_CHILD,
+            0,
+            0,
+            1,
+            1,
+            h,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        ensure!(!child.is_null(), "нет слоя интерфейса");
+        Ok(Self {
+            child,
+            effect,
+            visual,
+            _target: target,
+            _compositor: comp,
+            _queue: queue,
+        })
+    }
+}
+#[derive(Default)]
+pub struct Surface {
+    backdrop: Option<Backdrop>,
+    failed: bool,
+    last: Option<(usize, u8)>,
+}
+impl Surface {
+    pub fn available(&self) -> bool {
+        !self.failed
+    }
+    pub fn target(&mut self, h: HWND, strength: usize, fade: u8) -> HWND {
+        if self.last != Some((strength, fade)) {
+            if strength > 0 && self.backdrop.is_none() && !self.failed {
+                match unsafe { Backdrop::attach(h) } {
+                    Ok(layer) => self.backdrop = Some(layer),
+                    Err(_) => unsafe {
+                        DwmExtendFrameIntoClientArea(h, &[0; 4]);
+                        layered(h, true);
+                        self.failed = true;
+                    },
+                }
+            }
+            if let Some(b) = &self.backdrop {
+                // HostBackdrop is already blurred. Fade it in only at low strengths.
+                if let Some(effect) = &b.effect {
+                    if self.last.map(|v| v.0) != Some(strength) {
+                        let _ = blur::apply(effect, strength);
+                    }
+                }
+                let amount = (strength as f32 / 30.).min(1.) * (fade as f32 / 255.);
+                if b.visual.SetOpacity(amount).is_err() {
+                    let _ = b.visual.SetOpacity(0.);
+                    self.failed = true;
+                }
+            }
+            self.last = Some((strength, fade));
+        }
+        self.backdrop.as_ref().map_or(h, |b| b.child)
+    }
+}
 #[cfg(test)]
 impl Canvas {
     pub fn pixels(&self) -> Vec<u8> {
@@ -434,6 +586,11 @@ impl Canvas {
                 .iter()
                 .map(|p| *p as u8)
                 .collect()
+        }
+    }
+    pub fn capture_strip(&mut self, src: HDC, y: i32) {
+        unsafe {
+            BitBlt(self.dc, 0, y, 320, 100, src, 200, 260, SRCCOPY);
         }
     }
     pub fn snap(&self, name: &str) {

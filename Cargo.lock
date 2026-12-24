@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "happy-zapret-setup"
-version = "2.3.3"
+version = "2.4.0"
 dependencies = [
  "anyhow",
  "png",
@@ -309,6 +309,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "windows",
+ "windows-collections",
+ "windows-core",
+ "windows-numerics",
  "windows-sys 0.61.2",
  "zip",
 ]

@@ -9,9 +9,9 @@ impl App {
         .enumerate()
         {
             c.button(
-                23 + 148 * i as i32,
-                11,
-                138,
+                24 + 142 * i as i32,
+                10,
+                130,
                 36,
                 label,
                 id,
@@ -19,13 +19,13 @@ impl App {
             )
         }
         c.t(
-            596,
-            20,
-            204,
+            592,
+            18,
+            207,
             13,
             &format!("Активен {}", short(&self.profile.alt)),
         );
-        c.fill(24, 56, 864, 1, 80);
+        c.fill(24, 55, 864, 1, 80);
     }
     fn details(&self, c: &mut Canvas) {
         self.views(c, Details);
@@ -116,12 +116,15 @@ impl App {
             }
         }
         c.t(25, 500, 860, 14, &hint);
-        c.label(25,531,856,14,"При 3–10 замерах P95 равен худшей успешной задержке. Дополнительные адреса проверяются один раз.");
+        if let Some(badge)=self.pool.badge(name){
+            c.t(25,559,640,14,&format!("hidden pool  /  {badge}  ·  последний подбор"));
+        }
+        c.label(25,526,856,14,"При 3–10 замерах P95 равен худшей успешной задержке. Дополнительные адреса проверяются один раз.");
         c.button(
-            695,
-            560,
-            193,
-            35,
+            681,
+            550,
+            207,
+            38,
             if self.selected.is_some() {
                 "К таблице"
             } else {
@@ -183,9 +186,9 @@ impl App {
         );
         c.button(
             631,
-            555,
+            550,
             257,
-            39,
+            38,
             if self.probing.is_some() {
                 "Проверяю…"
             } else {

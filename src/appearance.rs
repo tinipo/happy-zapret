@@ -9,25 +9,41 @@ struct Look {
 impl Default for Look {
     fn default() -> Self {
         Self {
-            opacity: 42,
-            blur: 1,
-            art: 0,
+            opacity: 40,
+            blur: 75,
+            art: 1,
             compact: false,
             motion: true,
         }
     }
 }
 impl Look {
-    fn load() -> Self {
-        let text = read(home().join("appearance.txt"));
+    fn load(glass:usize) -> Self {
+        Self::from_saved(&read(home().join("appearance.txt")),glass)
+    }
+    // The old five-field file could say "blur" and "off" simultaneously.
+    // Mark new saves so an explicit 0% on the slider survives restarts.
+    fn from_saved(text:&str, glass:usize)->Self{
+        let mut look=Self::parse(text);
+        if !text.split_whitespace().any(|v|v=="v2"){
+            if look.opacity==42 {look.opacity=Self::default().opacity;}
+            if glass==0 && look.blur==0{
+                look.blur=Self::default().blur;
+                if look.opacity>=90 {look.opacity=Self::default().opacity;}
+            }
+        }
+        look
+    }
+    fn parse(text:&str)->Self{
         let values: Vec<_> = text
             .split_whitespace()
             .filter_map(|s| s.parse::<u32>().ok())
             .collect();
         if let [opacity, blur, art, compact, motion] = values[..] {
             Self {
-                opacity: opacity.clamp(15, 100),
-                blur: blur.min(2) as usize,
+                opacity: opacity.clamp(5, 100),
+                // Migrate the former system/acrylic/ordinary presets on read.
+                blur: match blur { 1=>75,2=>100,3=>65,n=>(n.min(100)/5*5) as usize },
                 art: art.min(3) as usize,
                 compact: compact == 1,
                 motion: motion == 1,
@@ -40,7 +56,7 @@ impl Look {
         atomic(
             home().join("appearance.txt"),
             format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} v2",
                 self.opacity, self.blur, self.art, self.compact as u8, self.motion as u8
             ),
         )
@@ -116,14 +132,14 @@ impl App {
         }
     }
     fn appearance(&self, c: &mut Canvas) {
-        c.icon(22, 9, 32);
-        c.t(65, 17, 300, 17, "ОФОРМЛЕНИЕ");
-        c.fill(24, 56, 864, 1, 80);
+        c.icon(25, 9, 34);
+        c.t(69, 17, 300, 17, "ОФОРМЛЕНИЕ");
+        c.fill(24, 55, 864, 1, 80);
         c.text(25, 68, 412, 24, "Внешний вид", 255, false, true, 0);
-        c.label(26, 112, 462, 14, "Общие настройки окна и уведомления");
+        c.label(26,112,462,14,if self.glass==0 && !self.can_blur {"размытие недоступно · используется стекло"}else if self.glass==0 && self.look.opacity==100{"увеличьте прозрачность, чтобы увидеть фон"}else{"общие настройки окна и уведомления"});
         for (i, s) in ["Блюр", "Стекло", "Тёмный"].iter().enumerate() {
             c.button(
-                25 + 152 * i as i32,
+                24 + 153 * i as i32,
                 151,
                 141,
                 40,
@@ -132,55 +148,23 @@ impl App {
                 if self.glass == i { 1 } else { 0 },
             );
         }
-        c.label(26, 219, 165, 16, "Прозрачность");
-        let enabled = self.glass != 2;
-        c.button(
-            321,
-            212,
-            36,
-            32,
-            "−",
-            if enabled { "opacity+" } else { "" },
-            0,
-        );
-        c.text(
-            359,
-            218,
-            71,
-            15,
-            &if enabled {
-                format!("{}%", 100 - self.look.opacity)
-            } else {
-                "—".into()
-            },
-            255,
-            true,
-            true,
-            1,
-        );
-        c.button(
-            434,
-            212,
-            36,
-            32,
-            "+",
-            if enabled { "opacity-" } else { "" },
-            0,
-        );
-        c.label(26, 271, 190, 16, "Размытие");
-        c.button(
-            253,
-            263,
-            217,
-            36,
-            if self.glass != 0 {
-                "Выкл."
-            } else {
-                ["Выкл.", "Обычное", "Акрил"][self.look.blur]
-            },
-            if self.glass == 0 { "blur" } else { "" },
-            0,
-        );
+        for (y, label, value, limit, enabled, minus, plus, prefix) in [
+            (211, "прозрачность",100-self.look.opacity as usize,95,self.glass!=2,"opacity+","opacity-","trans"),
+            (263, "сила блюра",self.look.blur,100,self.glass==0 && self.can_blur,"blur-","blur+","strength"),
+        ]{
+            c.label(25,y+7,131,15,label);
+            c.button(321,y,36,36,"−",if enabled && value>0{minus}else{""},0);
+            let text=if enabled{format!("{value}%")}else{"—".into()};
+            c.text(358,y+7,75,15,&text,255,true,true,1);
+            c.button(434,y,36,36,"+",if enabled && value<limit{plus}else{""},0);
+            c.fill(163,y+17,143,3,56);
+            if enabled{
+                let end=(142*value/limit) as i32;
+                c.fill(163,y+17,end.max(1),3,230);
+                c.fill(161+end,y+12,5,13,255);
+                c.target(159,y,151,36,prefix);
+            }
+        }
         self.settings_art(c);
         for x in [556, 816] {
             for y in [59, 234] {
@@ -201,7 +185,7 @@ impl App {
         {
             c.button(
                 24 + 219 * i as i32,
-                371,
+                372,
                 207,
                 36,
                 text,
@@ -212,7 +196,7 @@ impl App {
         c.button(
             24,
             420,
-            864,
+            426,
             40,
             if self.auto_update {
                 "[×]  Автообновление при открытии окна"
@@ -223,10 +207,16 @@ impl App {
             0,
         );
         c.button(
+            462, 420, 426, 40,
+            if self.tg_start { "[×]  tgwsproxy при входе в windows" }
+            else { "[ ]  tgwsproxy при входе в windows" },
+            "tg_start", 0,
+        );
+        c.button(
             24,
             472,
             426,
-            38,
+            40,
             if self.look.motion {
                 "[×]  Плавные эффекты"
             } else {
@@ -239,7 +229,7 @@ impl App {
             462,
             472,
             426,
-            38,
+            40,
             if self.look.compact {
                 "[×]  Компактное окно"
             } else {
@@ -248,14 +238,14 @@ impl App {
             "compact",
             0,
         );
-        c.button(24, 548, 165, 39, "Сбросить вид", "defaults", 2);
-        c.button(699, 548, 189, 39, "Готово", "close", 1);
+        c.button(24, 550, 207, 38, "Сбросить вид", "defaults", 2);
+        c.button(681, 550, 207, 38, "Готово", "close", 1);
     }
     fn compact_view(&self, c: &mut Canvas) {
-        self.stars(c, 15, 9, 29);
+        self.logo(c,Compact);
         c.t(50, 14, 115, 15, NAME);
-        c.button(166, 7, 110, 36, "Развернуть", "expand", 2);
-        c.button(278, 7, 40, 36, "⚙", "settings", 2);
+        c.button(164, 6, 110, 40, "Развернуть", "expand", 2);
+        c.button(277, 6, 40, 40, "⚙", "settings", 2);
         c.fill(18, 51, 394, 1, 80);
         self.profile_title(c, 18, 63, 149, 40);
         self.meter(c, 172, 68, 112);
@@ -272,7 +262,7 @@ impl App {
         c.button(
             18,
             266,
-            188,
+            191,
             38,
             if self.work.is_some() {
                 "Отменить"
@@ -287,9 +277,9 @@ impl App {
             1,
         );
         c.button(
-            218,
+            221,
             266,
-            194,
+            191,
             38,
             if self.release.is_some() {
                 "Обновления"
@@ -320,16 +310,18 @@ impl App {
             "bg0" | "bg1" | "bg2" | "defaults" => {
                 self.glass = if id == "defaults" {
                     self.look = Look::default();
-                    self.art = Some(Art::load());
+                    self.art = None;
                     0
                 } else {
                     id[2..].parse()?
                 };
+                if self.glass == 0 && self.look.blur == 0 { self.look.blur = 75; }
                 atomic(home().join("glass.txt"), self.glass.to_string())?;
             }
             "opacity+" => self.look.opacity = ((self.look.opacity / 5 + 1) * 5).min(100),
-            "opacity-" => self.look.opacity = ((self.look.opacity - 1) / 5 * 5).max(15),
-            "blur" => self.look.blur = (self.look.blur + 1) % 3,
+            "opacity-" => self.look.opacity = ((self.look.opacity - 1) / 5 * 5).max(5),
+            "blur-" => self.look.blur = self.look.blur.saturating_sub(5),
+            "blur+" => self.look.blur = (self.look.blur+5).min(100),
             "motion" => self.look.motion = !self.look.motion,
             "compact" => self.look.compact = !self.look.compact,
             "expand" => {
@@ -351,6 +343,12 @@ impl App {
             "art2" => {
                 self.art = Some(Art::mask());
                 self.look.art = 2;
+            }
+            "tg_start" => {
+                let enabled = !self.tg_start;
+                atomic(home().join("tg-start.txt"), if enabled {"1"} else {"0"})?;
+                self.tg_start = enabled;
+                return Ok(());
             }
             "auto_update" => {
                 let enabled = !self.auto_update;

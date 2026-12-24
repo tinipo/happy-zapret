@@ -16,6 +16,8 @@ use windows_sys::Win32::{
     System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+mod pool;
+use pool::Pool;
 mod bench;
 mod diagnostics;
 use bench::*;
@@ -110,11 +112,54 @@ fn log(p: P, s: &str) {
         let _ = writeln!(f, "{}  {s}", clock());
     }
 }
+fn caption(s: &str) -> String {
+    // Keep literal profile names (including compound names), paths and URLs intact.
+    if s.contains('\\') || s.contains("://") {
+        return s.to_owned();
+    }
+    let mut result = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        let mut len = 0;
+        if rest.starts_with(['A', 'E', 'F', 'S', 'G']) {
+            for (i, c) in rest.char_indices() {
+                if !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ') {
+                    break;
+                }
+                let word = &rest[..i + 1];
+                if profile_id(word) && !rest[i + 1..].starts_with(char::is_alphanumeric) {
+                    len = i + 1;
+                }
+                if i >= 40 {
+                    break;
+                }
+            }
+        }
+        if len > 0 {
+            result.push_str(&rest[..len]);
+            rest = &rest[len..];
+        } else {
+            let c = rest.chars().next().unwrap();
+            result.extend(c.to_lowercase());
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    result
+}
+#[test]
+fn captions() {
+    assert_eq!(
+        caption("Профиль FAKE TLS AUTO ALT3 · YouTube · HTTPS"),
+        "профиль FAKE TLS AUTO ALT3 · youtube · https"
+    );
+    assert_eq!(caption("GENERAL •"), "GENERAL •");
+    assert_eq!(caption("Проверить ALT12?"), "проверить ALT12?");
+}
 fn ask(s: &str) -> bool {
     unsafe {
         MessageBoxW(
             null_mut(),
-            w(s).as_ptr(),
+            w(caption(s)).as_ptr(),
             w(NAME).as_ptr(),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         ) == IDYES
@@ -124,7 +169,7 @@ fn alert(s: &str) {
     unsafe {
         MessageBoxW(
             null_mut(),
-            w(s).as_ptr(),
+            w(caption(s)).as_ptr(),
             w(NAME).as_ptr(),
             MB_OK | MB_SETFOREGROUND,
         );
@@ -429,7 +474,13 @@ impl Profile {
     }
     fn try_scan(&mut self, mode: &str, old: &str) -> Result<()> {
         let mut list = profiles(&self.root);
+        let mut pool = Pool::load(&list);
+
+        if mode == "scan" {
+            pool.filter(&mut list);
+        }
         if mode == "quick" {
+            list.retain(|a| !pool.contains(short(a)));
             list = shortlist(&list, old, &read(vault().join("comparison.txt")));
         }
         if let Some(a) = list.iter().find(|x| short(x) == mode) {
@@ -439,7 +490,7 @@ impl Profile {
             return self.complete(&s, "Выбран вручную");
         }
         let mut rows = vec![];
-
+        let mut outcomes: Vec<_> = list.iter().map(|name| (name, true)).collect();
         let mut candidates = vec![];
         let mut history = Vec::new();
         for (i, a) in list.iter().enumerate() {
@@ -460,6 +511,7 @@ impl Profile {
                 rows.push(short(a).to_string());
                 continue;
             }
+            outcomes[i].1 = score(&s) < 0;
             rows.push(row(a, &s));
             if score(&s) >= 0 {
                 history.push(med(&s[0]).max(med(&s[1])));
@@ -484,6 +536,7 @@ impl Profile {
         let mut finalists = Vec::new();
         // Keep both stages. A short sample and ten confirmation samples have different scores.
         for (_, a, index) in candidates {
+            outcomes[index].1 = true;
             cancelled()?;
             if self.alt != *a || active(&self.root)?.is_none() {
                 self.stop()?;
@@ -500,6 +553,7 @@ impl Profile {
             }
             rows[index] = row(a, &s);
             if score(&s) >= 0 {
+                outcomes[index].1 = false;
                 finalists.push((score(&s), a, s));
                 if finalists.len() == 3 {
                     break;
@@ -508,6 +562,10 @@ impl Profile {
         }
         finalists.sort_by_key(|f| f.0);
         cancelled()?;
+        // Never admit the whole list during a network outage. Still advance
+        // existing tickets, otherwise two dead profiles can starve the queue.
+        pool.finish(outcomes, !finalists.is_empty());
+        pool.save()?;
         atomic(vault().join("comparison.txt"), rows.join("\n"))?;
         for (_, a, s) in finalists {
             cancelled()?;
@@ -573,19 +631,25 @@ fn run() -> Result<()> {
             same(&env::current_exe()?, &exe()) && read(vault().join("ready")).trim() == sid()?,
             "Установка недоступна"
         );
+        let mode = if arg == "scan" {
+            read(home().join("mode.txt"))
+        } else {
+            String::new()
+        };
+        if mode == "clear_pool" {
+            Pool::default().save()?;
+            report(100, "пул очищен", "");
+            return Ok(());
+        }
         let mut p = Profile::load()?;
         p.detect()?;
         report(1, "Проверяю профиль…", "");
         return match arg {
             "check" => p.check(),
-            "scan" => {
-                let mode = read(home().join("mode.txt"));
-                match mode.as_str() {
-                    "pause" | "restart" | "resume" => p.control(&mode),
-                    _ => p.scan(&mode),
-                }
-            }
-            "clean" => cleanup(&p),
+            "scan" => match mode.as_str() {
+                "pause" | "restart" | "resume" => p.control(&mode),
+                _ => p.scan(&mode),
+            },
             "update" => update(&mut p),
             "import" => import(&mut p, args.get(3).context("Укажите папку")?),
             _ => bail!("Неизвестная задача"),

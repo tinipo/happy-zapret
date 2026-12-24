@@ -74,16 +74,18 @@ fn paste(h: HWND) -> String {
     }
 }
 impl App {
-    fn launch(&mut self, job: &str) {
+    fn launch(&mut self, job: &str) {self.launch_with_proxy(job,true)}
+    fn launch_with_proxy(&mut self, job:&str, proxy_enabled:bool){
         if self.work.is_some() {
             return;
         }
         self.fresh_measurement = false;
-        self.proxy_fresh = false;
+        self.proxy_fresh = !proxy_enabled;
+        if !proxy_enabled { self.tg_status="автозапуск выключен".into(); }
         if pause_state() != 0
             && !matches!(
                 job,
-                "resume" | "self" | "proxyrestart" | "clean" | "install"
+                "resume" | "self" | "proxyrestart" | "clear_pool" | "install"
             )
         {
             self.status = "Пауза · возобновите zapret в трее".into();
@@ -99,7 +101,7 @@ impl App {
         if !self.setup
             && job != "self"
             && job != "latest"
-            && job != "clean"
+            && job != "clear_pool"
             && job != "proxyrestart"
             && active(&self.profile.root).is_err()
         {
@@ -146,9 +148,9 @@ impl App {
                 }
                 Ok(())
             }
-            "clean" => dispatch("clean"),
+            "clear_pool" => dispatch("clear_pool"),
             _ => {
-                let proxy = thread::spawn(test_proxy);
+                let proxy = proxy_enabled.then(||thread::spawn(test_proxy));
                 let res = (|| -> Result<()> {
                     if job == "latest" {
                         report(12, "Проверяю релизы Flowseal", "");
@@ -165,7 +167,7 @@ impl App {
                         dispatch(&job)
                     }
                 })();
-                let _ = proxy.join();
+                if let Some(proxy)=proxy{let _=proxy.join();}
                 res
             }
         }));
@@ -218,11 +220,12 @@ impl App {
             }
         }
         if self.work.is_some() {
-            let s = STATUS.lock().unwrap().clone();
+            let s = std::mem::take(&mut *STATUS.lock().unwrap());
             if !s.is_empty() {
                 self.apply(&s)
             }
             if let Some((s, v)) = PROXY.lock().unwrap().take() {
+                self.revision=self.revision.wrapping_add(1);
                 self.proxy_fresh = true;
                 self.tg_status = s;
                 self.tg_version = v
@@ -244,7 +247,7 @@ impl App {
                         log(home().join("watch.log"), &self.status)
                     }
                     Ok(()) => {
-                        let s = STATUS.lock().unwrap().clone();
+                        let s = std::mem::take(&mut *STATUS.lock().unwrap());
                         if !s.is_empty() {
                             self.apply(&s)
                         }
@@ -362,8 +365,8 @@ impl App {
             "dismiss" => self.toast = false,
             "later" => self.release = None,
             "settings" | "sample" | "bg0" | "bg1" | "bg2" | "defaults" | "opacity+"
-            | "opacity-" | "blur" | "motion" | "compact" | "expand" | "art0" | "art1" | "art2"
-            | "art3" | "auto_update" => self.style_action(id)?,
+            | "opacity-" | "blur-" | "blur+" | "motion" | "compact" | "expand" | "art0" | "art1" | "art2"
+            | "art3" | "tg_start" | "auto_update" => self.style_action(id)?,
             "glass" => {
                 self.glass = (self.glass + 1) % 3;
                 atomic(home().join("glass.txt"), self.glass.to_string())?
@@ -409,6 +412,7 @@ impl App {
                 self.status = "Отменяю…".into()
             }
             "details" => {
+                self.pool=Pool::load(&profiles(&self.profile.root));
                 self.selected = None;
                 self.page = Details
             }
@@ -464,15 +468,12 @@ impl App {
                 self.launch(id)
             }
             "scan" => {
-                let count = profiles(&self.profile.root).len();
-                if ask(&format!("Проверить все профили ({count}) и сравнить тройку лучших по 10 сериям? Связь может прерываться.")){self.launch(id)}
+                let mut list = profiles(&self.profile.root);
+                Pool::load(&list).filter(&mut list);
+                let count = list.len();
+                if ask(&format!("Проверить профили ({count}) и сравнить тройку лучших по 10 сериям? Связь может прерываться.")){self.launch(id)}
             }
-            "clean" => {
-                if ask("Отправить старые сборки без hosts в корзину?")
-                {
-                    self.launch(id)
-                }
-            }
+            "clear_pool" => self.launch(id),
             "check" => self.launch(id),
             "lookup" if self.lookup.is_none() => {
                 self.status = "Проверяю версию…".into();

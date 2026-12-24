@@ -364,7 +364,7 @@ pub fn measure_with_retry(
         let mut lanes: [Vec<i32>; 4] = Default::default();
         let mut early = false;
         for (i, value) in rx {
-            lanes[i].push(value);
+            lanes[i].push(value.max(-1));
             let j = s[0].len();
             if lanes.iter().all(|v| v.len() > j) {
                 if n == 3 && retry < 5500 && j == 1 {
@@ -400,7 +400,8 @@ pub fn measure_with_retry(
             "Неполный замер"
         );
         for (i, t) in extras.into_iter().enumerate() {
-            s[i + 3].push(t.join().unwrap_or(-1))
+            let v = t.join().unwrap_or(-1);
+            s[i + 3].push(v.max(-1))
         }
         Ok(())
     })?;
@@ -510,4 +511,12 @@ fn adaptive_limits() {
         assert!(!rejected(&lanes));
         lanes[i][1] = -1;
     }
+}
+
+#[test]
+fn pool_eligibility() {
+    let mut s = parse("ALT|3|100,110,120|100,111,113|80,90,90|-1");
+    assert!(score(&s) >= 0);
+    s[1][1] = -1;
+    assert!(score(&s) < 0);
 }

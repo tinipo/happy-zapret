@@ -146,6 +146,11 @@ fn main() {
             ],
         ),
     );
+    // Layered child windows require Windows 8+ awareness.
+    res(&mut b,24,1,br#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
+<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility></assembly>"#);
+    println!("cargo:rustc-link-arg=/MANIFEST:NO");
     let file = out.join("stars.res");
     fs::write(&file, b).unwrap();
     println!("cargo:rustc-link-arg={}", file.display());

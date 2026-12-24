@@ -355,6 +355,7 @@ pub fn wizard(src: &str, auto: bool, tg: bool) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(test)]
 fn protected_files(p: &Path) -> bool {
     let Ok(list) = fs::read_dir(p) else {
         return true;
@@ -372,37 +373,6 @@ fn protected_files(p: &Path) -> bool {
         }
     }
     false
-}
-pub fn cleanup(p: &Profile) -> Result<()> {
-    let mut count = 0;
-    for d in entries(&vault()) {
-        let n = d.file_name().unwrap().to_string_lossy();
-        if !n
-            .strip_prefix("build-")
-            .is_some_and(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))
-            || p.root.starts_with(&d)
-            || !d.join(".managed").is_file()
-            || safe(&d).is_err()
-            || protected_files(&d)
-        {
-            continue;
-        }
-        let mut from = w(&d);
-        from.push(0);
-        unsafe {
-            let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
-            op.wFunc = FO_DELETE;
-            op.pFrom = from.as_ptr();
-            op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as _;
-            ensure!(
-                SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0,
-                "Ошибка корзины"
-            )
-        }
-        count += 1
-    }
-    report(100, &format!("В корзину перемещено сборок — {count}"), "");
-    Ok(())
 }
 fn running_task(name: &str) -> Result<IRegisteredTask> {
     unsafe {
@@ -422,7 +392,7 @@ pub fn dispatch(job: &str) -> Result<()> {
     let mut scheduled = None;
     let child = if matches!(
         job,
-        "check" | "scan" | "quick" | "pause" | "resume" | "restart"
+        "check" | "scan" | "clear_pool" | "quick" | "pause" | "resume" | "restart"
     ) || profile_id(job)
     {
         let name = task(if job == "check" { "check" } else { "scan" }, &sid()?);
