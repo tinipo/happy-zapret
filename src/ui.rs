@@ -35,6 +35,9 @@ impl Page {
         }
         c
     }
+    fn returns_back(self) -> bool {
+        matches!(self, Settings | Updates | Folders | Table | Details | Diag)
+    }
     fn size(self) -> (i32, i32) {
         match self {
             Compact => (430, 322),
@@ -348,7 +351,12 @@ impl App {
         if page != Toast {
             let close_x = page.size().0 - 65;
             c.button(close_x - 44, 6, 40, 40, "─", "min", 2);
-            c.button(close_x, 6, 40, 40, "╳", "close", 2)
+            if page.returns_back() {
+                c.button(close_x, 6, 40, 40, "", "close", 2);
+                c.text(close_x, 12, 40, 21, "←", 255, false, true, 1);
+            } else {
+                c.button(close_x, 6, 40, 40, "╳", "close", 2)
+            }
         }
         match page {
             Compact => self.compact_view(c),
@@ -1954,5 +1962,30 @@ fn minimize_keeps_settings() {
         ShowWindow(h, SW_RESTORE);
         assert!(IsIconic(h) == 0 && app.page == Settings);
         DestroyWindow(h);
+    }
+}
+
+#[test]
+fn back_navigation() {
+    let mut a = App::new(true);
+    a.setup = false;
+    a.look = Look::default();
+    for page in [Settings, Updates, Folders, Table, Details, Diag] {
+        assert!(page.returns_back());
+        a.page = page;
+        a.visible = true;
+        assert!(!a.act(null_mut(), "close").unwrap());
+        assert!(a.visible && a.page == Main);
+    }
+    a.page = Details;
+    a.selected = Some(0);
+    a.act(null_mut(), "close").unwrap();
+    assert!(a.page == Table && a.selected.is_none());
+    a.setup = true;
+    a.page = Folders;
+    a.act(null_mut(), "close").unwrap();
+    assert!(a.page == Setup);
+    for p in [Main, Compact, Setup, Toast] {
+        assert!(!p.returns_back());
     }
 }
