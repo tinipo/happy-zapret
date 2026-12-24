@@ -242,6 +242,31 @@ impl Canvas {
             }
         }
     }
+    // Only the compact/full switch needs a resize. Keep the current monitor and origin.
+    pub fn resize_at_current_position(&self, h: HWND) {
+        unsafe {
+            let mut r = RECT::default();
+            let mut mon = MONITORINFO::default();
+            mon.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetWindowRect(h, &mut r) == 0 {
+                return;
+            }
+            if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mon) != 0 {
+                let a = mon.rcWork;
+                r.left = r.left.clamp(a.left, (a.right - self.width).max(a.left));
+                r.top = r.top.clamp(a.top, (a.bottom - self.height).max(a.top));
+            }
+            SetWindowPos(
+                h,
+                null_mut(),
+                r.left,
+                r.top,
+                self.width,
+                self.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
     pub fn place(&self, h: HWND, pop: bool) {
         unsafe {
             let a = area();
