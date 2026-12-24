@@ -21,7 +21,11 @@ impl Page {
         let (w, hgt) = self.size();
         if cache.is_none() {
             let c = Canvas::new(w, hgt);
-            c.place(h, false);
+            if unsafe { IsWindowVisible(h) } != 0 {
+                c.resize_at_current_position(h)
+            } else {
+                c.place(h, false)
+            }
             *cache = Some(c);
         } else if page.size() != self.size() {
             let c = Canvas::new(w, hgt);
@@ -338,6 +342,31 @@ impl App {
             self.art_at(c, 652, 71, 192)
         }
     }
+    fn refresh_art(&self, c: &mut Canvas, page: Page) -> (i32, i32, i32, i32) {
+        // Padding absorbs independent rounding of origin and size at fractional DPI.
+        let region = match page {
+            Main | Setup => (644, 66, 208, 174),
+            Compact => (302, 57, 100, 83),
+            Settings => (589, 71, 208, 174),
+            Toast => (299, 41, 134, 112),
+            _ => unreachable!(),
+        };
+        let (x, y, w, h) = region;
+        c.fill(x, y, w, h, 0);
+        match page {
+            Main => self.main_art(c),
+            Compact => self.art_at(c, 303, 58, 98),
+            Settings => self.settings_art(c),
+            Toast => self.art_at(c, 300, 42, 132),
+            Setup => {
+                if let Some(art) = &self.art {
+                    c.girl(art, 646, 68, self.frame, 204)
+                }
+            }
+            _ => unreachable!(),
+        }
+        region
+    }
     fn render(&self, c: &mut Canvas, page: Page) {
         c.start();
         let busy = self.work.is_some();
@@ -637,7 +666,7 @@ impl App {
                 let expected = msg
                     .rsplit_once(" из ")
                     .and_then(|(_, n)| n.parse::<usize>().ok())
-                    .filter(|n| [3, 5, 10].contains(n))
+                    .filter(|n| [2, 3, 5, 10].contains(n))
                     .unwrap_or(self.data[0].len());
                 let desc = if progress == 0 && self.status.contains("сеть") {
                     "Проверка начнётся после подключения".to_owned()
@@ -1215,9 +1244,12 @@ pub fn run(mode: &str) -> Result<()> {
         let mut app = App::new(setup);
         app.visible = setup || !matches!(mode, "/startup" | "/traycheck" | "/menu" | "/resume");
         let mut page = app.page;
+        let mut minimized_since = None;
+        let mut painted_second = None;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
         let mut style = 99;
+        let mut last_toast = None;
         let mut shown = false;
         let animation_start = Instant::now();
         let mut was_open = false;
@@ -1418,15 +1450,43 @@ pub fn run(mode: &str) -> Result<()> {
             }
             if app.visible {
                 if drawable {
+                    minimized_since = None;
+                    let stamp = clock();
+                    let idle_main = matches!(app.page, Main | Settings | Compact | Setup)
+                        && app.reveal.elapsed() >= ms(500)
+                        && app.release.is_none()
+                        && app.work.is_none()
+                        && !app.toast;
+                    let partial = idle_main
+                        && msg.message == WM_TIMER
+                        && msg.hwnd == h
+                        && msg.wParam == 1
+                        && painted_second.as_ref() == Some(&stamp)
+                        && main_canvas.is_some()
+                        && page == app.page;
                     let c = app.page.canvas(h, &mut page, &mut main_canvas);
-                    app.render(c, page);
-                    c.show(h, app.alpha(), 255)
+                    if partial {
+                        if app.look.motion {
+                            let region = app.refresh_art(c, page);
+                            c.show_art(h, app.alpha(), region);
+                        }
+                    } else {
+                        app.render(c, page);
+                        c.show(h, app.alpha(), 255);
+                    }
+                    painted_second = idle_main.then_some(stamp);
+                } else {
+                    painted_second = None;
+                    if minimized_since.get_or_insert_with(Instant::now).elapsed() >= ms(5000) {
+                        main_canvas = None;
+                    }
                 }
                 if IsWindowVisible(h) == 0 {
                     ShowWindow(h, SW_SHOW);
                     SetForegroundWindow(h);
                 }
             } else if IsWindowVisible(h) != 0 {
+                painted_second = None;
                 ShowWindow(h, SW_HIDE);
             }
             if app.toast {
@@ -1436,7 +1496,7 @@ pub fn run(mode: &str) -> Result<()> {
                     c.place(pop, true);
                     c
                 });
-                app.render(mini, Toast);
+
                 if !shown {
                     app.appeared = Instant::now();
                     shown = true;
@@ -1450,11 +1510,37 @@ pub fn run(mode: &str) -> Result<()> {
                 } else {
                     255
                 };
-                mini.show(pop, app.alpha(), fade);
+                let key = (
+                    app.status.clone(),
+                    app.progress,
+                    (
+                        app.fresh_measurement,
+                        app.proxy_fresh,
+                        app.work.is_some(),
+                        app.alpha(),
+                        app.look.art,
+                        app.look.motion,
+                    ),
+                    app.data.clone(),
+                    app.alt.clone(),
+                    app.tg_status.clone(),
+                    fade,
+                );
+                if fade == 255 && msg.message == WM_TIMER && last_toast.as_ref() == Some(&key) {
+                    if app.look.motion {
+                        let region = app.refresh_art(mini, Toast);
+                        mini.show_art(pop, app.alpha(), region);
+                    }
+                } else {
+                    app.render(mini, Toast);
+                    mini.show(pop, app.alpha(), fade);
+                }
+                last_toast = Some(key);
                 if IsWindowVisible(pop) == 0 {
                     ShowWindow(pop, SW_SHOWNOACTIVATE);
                 }
             } else if IsWindowVisible(pop) != 0 {
+                last_toast = None;
                 shown = false;
                 toast_canvas = None;
                 ShowWindow(pop, SW_HIDE);
@@ -1987,5 +2073,56 @@ fn back_navigation() {
     assert!(a.page == Setup);
     for p in [Main, Compact, Setup, Toast] {
         assert!(!p.returns_back());
+    }
+}
+#[test]
+fn partial_matches_full() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        for (p, name) in [
+            (Main, "main"),
+            (Setup, "setup"),
+            (Settings, "settings"),
+            (Compact, "compact"),
+            (Toast, "toast"),
+        ] {
+            let mut a = App::new(p == Setup);
+            a.look.motion = true;
+            a.reveal = Instant::now() - ms(1000);
+            let (w, h) = p.size();
+            let mut c = Canvas::scaled(w, h, scale);
+            let mut full = Canvas::scaled(w, h, scale);
+            for kind in 0..3 {
+                a.look.art = kind;
+                a.art = Some(if kind == 2 { Art::mask() } else { Art::load() });
+                a.frame = 0;
+                a.art_time = 0.;
+                a.render(&mut c, p);
+                for f in [1, 4, 7] {
+                    a.frame = f;
+                    a.art_time = f as f64 / 10.;
+                    a.refresh_art(&mut c, p);
+                    a.render(&mut full, p);
+                    let actual = c.pixels();
+                    let expected = full.pixels();
+                    for (i, (a1, b1)) in actual.iter().zip(&expected).enumerate() {
+                        if a1 == b1 {
+                            continue;
+                        }
+                        let row = (w as f64 * scale).round() as usize;
+                        let x = i % row;
+                        let y = i / row;
+                        // Main clock can change between the two reference renders.
+                        if p == Main
+                            && (x as f64 / scale) > 435.
+                            && (x as f64 / scale) < 536.
+                            && y as f64 / scale < 95.
+                        {
+                            continue;
+                        }
+                        panic!("{name} scale {scale} kind {kind} frame {f} at {x},{y}")
+                    }
+                }
+            }
+        }
     }
 }

@@ -301,23 +301,33 @@ impl Canvas {
         }
     }
     pub fn show(&self, h: HWND, alpha: u32, fade: u8) {
+        self.present(h, alpha, fade, None)
+    }
+    pub fn show_art(&self, h: HWND, alpha: u32, (x, y, w, hgt): (i32, i32, i32, i32)) {
+        self.present(h, alpha, 255, Some(self.bounds(x, y, w, hgt)))
+    }
+    fn present(&self, h: HWND, alpha: u32, fade: u8, dirty: Option<RECT>) {
         unsafe {
             GdiFlush();
-
             let bits =
                 std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize);
-            for (i, p) in bits.iter_mut().enumerate() {
-                let x = i % self.width as usize;
-                let v = if x == 0
-                    || x + 1 == self.width as usize
-                    || i < self.width as usize
-                    || i >= ((self.height - 1) * self.width) as usize
-                {
-                    90
-                } else {
-                    *p & 255
-                };
-                *p = gray(v) | ((alpha + (255 - alpha) * v / 255) << 24)
+            let area = dirty.unwrap_or(rect(0, 0, self.width, self.height));
+            for y in area.top..area.bottom {
+                let row = &mut bits
+                    [(y * self.width + area.left) as usize..(y * self.width + area.right) as usize];
+                for p in row.iter_mut() {
+                    let v = *p & 255;
+                    *p = gray(v) | ((alpha + (255 - alpha) * v / 255) << 24);
+                }
+                if dirty.is_none() {
+                    let border = gray(90) | ((alpha + (255 - alpha) * 90 / 255) << 24);
+                    if y == 0 || y == self.height - 1 {
+                        row.fill(border)
+                    } else {
+                        row[0] = border;
+                        row[self.width as usize - 1] = border
+                    }
+                }
             }
             let blend = BLENDFUNCTION {
                 BlendOp: 0,
@@ -329,6 +339,22 @@ impl Canvas {
                 cx: self.width,
                 cy: self.height,
             };
+            if let Some(region) = dirty {
+                let origin = POINT::default();
+                let info = UPDATELAYEREDWINDOWINFO {
+                    cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    psize: &size,
+                    hdcSrc: self.dc,
+                    pptSrc: &origin,
+                    pblend: &blend,
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: &region,
+                    ..Default::default()
+                };
+                if UpdateLayeredWindowIndirect(h, &info) != 0 {
+                    return;
+                }
+            }
             UpdateLayeredWindow(
                 h,
                 null_mut(),
@@ -401,6 +427,15 @@ pub fn glass(h: HWND, mode: usize, blur: usize) {
 
 #[cfg(test)]
 impl Canvas {
+    pub fn pixels(&self) -> Vec<u8> {
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize)
+                .iter()
+                .map(|p| *p as u8)
+                .collect()
+        }
+    }
     pub fn snap(&self, name: &str) {
         unsafe {
             GdiFlush();

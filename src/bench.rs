@@ -112,14 +112,14 @@ fn client() -> Result<Client> {
 fn probe(url: &str, status: u16, marker: &str) -> i32 {
     (|| -> Result<i32> {
         let cl = client()?;
-        Ok(request(&cl, url, status, marker))
+        Ok(request(&cl, url, status, marker, 5500))
     })()
     .unwrap_or(-1)
 }
-fn request(cl: &Client, url: &str, status: u16, marker: &str) -> i32 {
+fn request(cl: &Client, url: &str, status: u16, marker: &str, timeout: u64) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let mut r = cl.get(url).send()?;
+        let mut r = cl.get(url).timeout(ms(timeout)).send()?;
         ensure!(r.status() == status);
         if marker == "jpeg" {
             let mut b = [0; 2];
@@ -254,6 +254,28 @@ fn extra(cl: &Client, i: usize) -> i32 {
     .unwrap_or(-1)
 }
 pub fn measure(name: &str, n: usize, base: i32, step: i32) -> Result<Series> {
+    measure_with_retry(name, n, base, step, 5500)
+}
+
+// Never shorten the first attempt or any sample that could still qualify.
+pub fn retry_budget(history: &[i32]) -> u64 {
+    if history.len() < 3 {
+        5500
+    } else {
+        (med(history) as u64 * 4).clamp(2500, 5500)
+    }
+}
+fn rejected(lanes: &[Vec<i32>; 4]) -> bool {
+    lanes.iter().all(|v| v.as_slice().starts_with(&[-1, -1]))
+}
+
+pub fn measure_with_retry(
+    name: &str,
+    n: usize,
+    base: i32,
+    step: i32,
+    retry: u64,
+) -> Result<Series> {
     let mut s = Series::default();
     let cold = Client::builder()
         .no_proxy()
@@ -273,7 +295,10 @@ pub fn measure(name: &str, n: usize, base: i32, step: i32) -> Result<Series> {
             extras.push(scope.spawn(move || extra(c, i)))
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let mut gates = Vec::new();
         for lane in 0..4 {
+            let (gate, decision) = std::sync::mpsc::channel();
+            gates.push(gate);
             let tx = tx.clone();
             let cl = &cold;
             let cf = &cf;
@@ -281,28 +306,53 @@ pub fn measure(name: &str, n: usize, base: i32, step: i32) -> Result<Series> {
                 if lane == 3 {
                     cloud(cf);
                 }
+                let mut failed = true;
                 for j in 0..n {
                     if cancelled().is_err() {
                         break;
                     }
+                    let timeout = if n == 3 && j == 1 && failed && lane < 3 {
+                        retry
+                    } else {
+                        5500
+                    };
                     let value = match lane {
-                        0 => request(cl, "https://www.youtube.com/generate_204", 204, ""),
+                        0 => request(cl, "https://www.youtube.com/generate_204", 204, "", timeout),
                         1 => request(
                             cl,
                             "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
                             200,
                             "jpeg",
+                            timeout,
                         ),
                         2 => request(
                             cl,
                             "https://discord.com/api/v10/gateway",
                             200,
                             "wss://gateway.discord.gg",
+                            timeout,
                         ),
                         _ => cloud(cf),
                     };
+                    failed &= value < 0;
+                    let wait = n == 3 && retry < 5500 && j == 1 && failed;
                     if tx.send((lane, value)).is_err() {
                         break;
+                    }
+                    // Release on cancellation even if another lane exited before sample two.
+                    if wait {
+                        let deadline = Instant::now() + ms(15000);
+                        loop {
+                            match decision.recv_timeout(ms(50)) {
+                                Ok(true) => break,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                    if cancelled().is_ok() && Instant::now() < deadline =>
+                                {
+                                    continue
+                                }
+                                _ => return,
+                            }
+                        }
                     }
                     if j + 1 < n {
                         thread::sleep(ms(if lane == 3 { 125 } else { 25 }))
@@ -312,10 +362,17 @@ pub fn measure(name: &str, n: usize, base: i32, step: i32) -> Result<Series> {
         }
         drop(tx);
         let mut lanes: [Vec<i32>; 4] = Default::default();
+        let mut early = false;
         for (i, value) in rx {
             lanes[i].push(value);
             let j = s[0].len();
             if lanes.iter().all(|v| v.len() > j) {
+                if n == 3 && retry < 5500 && j == 1 {
+                    early = rejected(&lanes) && network_available();
+                    for gate in &gates {
+                        let _ = gate.send(!early);
+                    }
+                }
                 let (a, b) = (lanes[0][j], lanes[1][j]);
                 s[0].push(if a < 0 || b < 0 { -1 } else { a.max(b) });
                 s[1].push(lanes[2][j]);
@@ -323,21 +380,25 @@ pub fn measure(name: &str, n: usize, base: i32, step: i32) -> Result<Series> {
                 report(
                     base + j as i32 * step / n as i32,
                     &format!(
-                        "{} · {} · {} из {n}",
+                        "{} · {} · {} из {}",
                         short(name),
                         if n == 10 {
                             "Финал"
                         } else {
                             "Проверка"
                         },
-                        j + 1
+                        j + 1,
+                        if early { 2 } else { n }
                     ),
                     &row(name, &s),
                 );
             }
         }
         cancelled()?;
-        ensure!(s[0].len() == n, "Неполный замер");
+        ensure!(
+            s[0].len() == n || (early && s[0].len() == 2),
+            "Неполный замер"
+        );
         for (i, t) in extras.into_iter().enumerate() {
             s[i + 3].push(t.join().unwrap_or(-1))
         }
@@ -435,4 +496,18 @@ fn rating_scale() {
     assert!(quality(&a) < good);
     a[0][0] = -1;
     assert_eq!(quality(&a), 0);
+}
+#[test]
+fn adaptive_limits() {
+    assert_eq!(retry_budget(&[1, 2]), 5500);
+    assert_eq!(retry_budget(&[500, 600, 700]), 2500);
+    assert_eq!(retry_budget(&[1000, 800, 4000]), 4000);
+    assert_eq!(retry_budget(&[2000, 3000, 4000]), 5500);
+    let mut lanes = [vec![-1, -1], vec![-1, -1], vec![-1, -1], vec![-1, -1]];
+    assert!(rejected(&lanes));
+    for i in 0..4 {
+        lanes[i][1] = 100;
+        assert!(!rejected(&lanes));
+        lanes[i][1] = -1;
+    }
 }

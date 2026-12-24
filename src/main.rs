@@ -313,7 +313,7 @@ impl Profile {
                 "Профиль изменён извне"
             );
             terminate(id, &self.root.join(r"bin\winws2.exe"))?;
-            thread::sleep(ms(150));
+            // terminate() already waited for the original process handle.
         }
         Ok(())
     }
@@ -335,14 +335,16 @@ impl Profile {
                 cmd.kill()?;
                 bail!("Истекло время запуска")
             }
-            thread::sleep(ms(100));
+            thread::sleep(ms(25));
         }
         let begin = Instant::now();
         while active(&self.root)?.is_none() && begin.elapsed() < ms(2500) {
-            thread::sleep(ms(80));
+            thread::sleep(ms(25));
         }
-        thread::sleep(ms(400));
-        self.owned = active(&self.root)?.context("Профиль не запустился")?;
+        let pid = active(&self.root)?.context("Профиль не запустился")?;
+        thread::sleep(ms(180));
+        ensure!(active(&self.root)? == Some(pid), "Профиль перезапущен");
+        self.owned = pid;
         Ok(())
     }
     fn complete(&self, s: &Series, msg: &str) -> Result<()> {
@@ -439,6 +441,7 @@ impl Profile {
         let mut rows = vec![];
 
         let mut candidates = vec![];
+        let mut history = Vec::new();
         for (i, a) in list.iter().enumerate() {
             cancelled()?;
             let p = 4 + (57 * i / list.len()) as i32;
@@ -452,13 +455,14 @@ impl Profile {
                 rows.push(short(a).to_string());
                 continue;
             }
-            let s = measure(a, 3, p, 2)?;
+            let s = measure_with_retry(a, 3, p, 2, retry_budget(&history))?;
             if active(&self.root)?.is_none() {
                 rows.push(short(a).to_string());
                 continue;
             }
             rows.push(row(a, &s));
             if score(&s) >= 0 {
+                history.push(med(&s[0]).max(med(&s[1])));
                 candidates.push((score(&s), a, i))
             }
         }

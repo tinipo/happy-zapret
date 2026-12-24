@@ -108,6 +108,13 @@ impl App {
         c.fill(x, y + 29, w * q.max(0) / 100, 3, 248);
         c.target(x, y, w, 34, "rating");
     }
+    fn settings_art(&self,c:&mut Canvas){
+        if self.look.art == 0 {
+            self.art_at(c, 591, 73, 204)
+        } else {
+            self.art_at(c, 597, 76, 192)
+        }
+    }
     fn appearance(&self, c: &mut Canvas) {
         c.icon(22, 9, 32);
         c.t(65, 17, 300, 17, "ОФОРМЛЕНИЕ");
@@ -174,11 +181,7 @@ impl App {
             if self.glass == 0 { "blur" } else { "" },
             0,
         );
-        if self.look.art == 0 {
-            self.art_at(c, 591, 73, 204)
-        } else {
-            self.art_at(c, 597, 76, 192)
-        }
+        self.settings_art(c);
         for x in [556, 816] {
             for y in [59, 234] {
                 c.t(x, y, 15, 14, "+")
