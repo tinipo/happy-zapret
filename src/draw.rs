@@ -40,9 +40,14 @@ impl Canvas {
             let scale = (windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f64 / 96.)
                 .min((a.bottom - a.top - 8) as f64 / height as f64)
                 .min((a.right - a.left) as f64 / width as f64);
+            Self::scaled(width, height, scale)
+        }
+    }
+    pub(super) fn scaled(width: i32, height: i32, scale: f64) -> Self {
+        unsafe {
             let (width, height) = (
-                (width as f64 * scale) as i32,
-                (height as f64 * scale) as i32,
+                (width as f64 * scale).round() as i32,
+                (height as f64 * scale).round() as i32,
             );
             let dc = CreateCompatibleDC(null_mut());
             let mut info = BITMAPINFO::default();
@@ -87,18 +92,24 @@ impl Canvas {
             .map(|p| p.1.clone())
             .unwrap_or_default()
     }
+    // Scale both edges together so adjacent controls share the same pixel boundary.
+    fn bounds(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        let left = self.z(x);
+        let top = self.z(y);
+        RECT {
+            left,
+            top,
+            right: self.z(x + w).max(left + 1),
+            bottom: self.z(y + h).max(top + 1),
+        }
+    }
     pub fn target(&mut self, x: i32, y: i32, a: i32, b: i32, id: &str) {
-        self.hits
-            .push((rect(self.z(x), self.z(y), self.z(a), self.z(b)), id.into()))
+        self.hits.push((self.bounds(x, y, a, b), id.into()))
     }
     pub fn fill(&self, x: i32, y: i32, a: i32, b: i32, n: u32) {
         unsafe {
             let brush = CreateSolidBrush(gray(n));
-            FillRect(
-                self.dc,
-                &rect(self.z(x), self.z(y), self.z(a), self.z(b).max(1)),
-                brush,
-            );
+            FillRect(self.dc, &self.bounds(x, y, a, b), brush);
             DeleteObject(brush);
         }
     }
@@ -414,10 +425,9 @@ include!("starfield.rs");
 
 #[test]
 fn art_at_display_scales() {
-    let mut c = Canvas::new(410, 340);
-    for scale in [1., 1.25, 1.5] {
-        c.scale = scale;
-        for w in [180, 106, 98, 170, 132, 158] {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut c = Canvas::scaled(260, 218, scale);
+        for w in [216, 106, 98, 192, 204] {
             for art in [Art::load(), Art::mask()] {
                 for frame in 0..if art.mask { 1 } else { 8 } {
                     c.start();
@@ -426,10 +436,12 @@ fn art_at_display_scales() {
                 }
             }
         }
-        for i in 0..80 {
-            c.start();
-            c.starfield(10, 10, 158, i as f64 / 10.);
-            assert!(c.inside(9, 9, 169, 143));
+        for width in [192, 106, 98] {
+            for i in 0..80 {
+                c.start();
+                c.starfield(10, 10, width, i as f64 / 10.);
+                assert!(c.inside(9, 9, 11 + width, 11 + width * 5 / 6));
+            }
         }
     }
 }

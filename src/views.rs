@@ -19,13 +19,13 @@ impl App {
             )
         }
         c.t(
-            596,
+            630,
             20,
-            204,
+            216,
             13,
             &format!("Активен {}", short(&self.profile.alt)),
         );
-        c.fill(24, 56, 802, 1, 80);
+        c.fill(24, 56, 864, 1, 80);
     }
     fn details(&self, c: &mut Canvas) {
         self.views(c, Details);
@@ -36,7 +36,7 @@ impl App {
             .unwrap_or((&self.alt, &self.data));
         c.text(
             25,
-            75,
+            65,
             226,
             if name.len() > 13 { 18 } else { 26 },
             name,
@@ -47,8 +47,8 @@ impl App {
         );
         c.t(
             256,
-            81,
-            572,
+            71,
+            622,
             15,
             &format!(
                 "{} / 100   ·   Успех {}   ·   Исх. балл {}   ·   Серий {}",
@@ -59,20 +59,20 @@ impl App {
             ),
         );
         let headings = ["Сервис", "Успех", "Медиана", "P95", "Джиттер", "Ошибки"];
-        for (x, t) in [34, 252, 385, 510, 612, 736].into_iter().zip(headings) {
-            c.text(x, 126, 126, 14, t, 190, true, false, 0)
+        for (x, t) in [34, 270, 412, 540, 646, 772].into_iter().zip(headings) {
+            c.text(x, 110, 110, 14, t, 190, true, false, 0)
         }
         let mut hint =
             String::from("Наведите на строку, чтобы увидеть все задержки в мс.   ×  Ошибка");
         for (i, v) in s.iter().enumerate() {
-            let y = 156 + 33 * i as i32;
+            let y = 136 + 30 * i as i32;
             let id = format!("metric{i}");
             let hot = c.hot == id;
             c.fill(
                 24,
                 y,
-                801,
-                32,
+                864,
+                29,
                 if hot {
                     45
                 } else if i < 3 {
@@ -83,10 +83,10 @@ impl App {
                     8
                 },
             );
-            c.target(24, y, 801, 32, &id);
+            c.target(24, y, 864, 29, &id);
             c.t(34, y + 5, 213, 15, NAMES[i]);
             if v.is_empty() {
-                c.text(252, y + 6, 480, 14, "Нет данных", 140, true, false, 0);
+                c.text(270, y + 6, 480, 14, "Нет данных", 140, true, false, 0);
                 continue;
             }
             let fail = v.iter().filter(|x| **x < 0).count();
@@ -101,7 +101,7 @@ impl App {
                 unit(delta(v, true)),
                 format!("{:.0}%", 100. * fail as f64 / v.len() as f64),
             ];
-            for (x, t) in [252, 385, 510, 612, 736].into_iter().zip(values) {
+            for (x, t) in [270, 412, 540, 646, 772].into_iter().zip(values) {
                 c.t(x, y + 5, 115, 14, &t)
             }
             if hot {
@@ -115,11 +115,11 @@ impl App {
                 )
             }
         }
-        c.t(25, 563, 797, 14, &hint);
-        c.label(25,596,800,14,"При 3–10 замерах P95 равен худшей успешной задержке. Дополнительные адреса проверяются один раз.");
+        c.t(25, 500, 860, 14, &hint);
+        c.label(25,531,856,14,"При 3–10 замерах P95 равен худшей успешной задержке. Дополнительные адреса проверяются один раз.");
         c.button(
-            632,
-            626,
+            695,
+            560,
             193,
             35,
             if self.selected.is_some() {
@@ -134,15 +134,15 @@ impl App {
     fn diagnostic(&self, c: &mut Canvas) {
         self.views(c, Diag);
         c.text(24, 73, 675, 22, "Проверка соединения", 255, false, true, 0);
-        c.label(24,108,801,14,"Код HTTP · от начала до завершения TLS / весь HTTPS-запрос. Время в мс, без запуска curl.");
-        for (x, h) in [(34, "Узел"), (325, "TLS 1.2"), (580, "TLS 1.3")] {
-            c.t(x, 150, 240, 15, h)
+        c.label(24,100,864,14,"Код HTTP · от начала до завершения TLS / весь HTTPS-запрос. Время в мс, без запуска curl.");
+        for (x, h) in [(34, "Узел"), (350, "TLS 1.2"), (616, "TLS 1.3")] {
+            c.t(x, 134, 240, 15, h)
         }
         for (i, (host, _)) in diagnostics::HOSTS.iter().enumerate() {
-            let y = 180 + 38 * i as i32;
-            c.fill(24, y, 801, 37, if i % 2 == 0 { 18 } else { 10 });
+            let y = 160 + 35 * i as i32;
+            c.fill(24, y, 864, 34, if i % 2 == 0 { 18 } else { 10 });
             c.t(34, y + 8, 260, 15, host);
-            for (j, x) in [325, 580].into_iter().enumerate() {
+            for (j, x) in [350, 616].into_iter().enumerate() {
                 c.t(
                     x,
                     y + 8,
@@ -154,7 +154,7 @@ impl App {
         }
         c.t(
             26,
-            429,
+            389,
             795,
             16,
             &format!(
@@ -163,27 +163,27 @@ impl App {
             ),
         );
         for (i, ip) in diagnostics::IP.iter().enumerate() {
-            let x = 26 + 200 * i as i32;
-            c.t(x, 481, 190, 14, ip);
+            let x = 26 + 216 * i as i32;
+            c.t(x, 427, 190, 14, ip);
             c.t(
                 x,
-                506,
+                452,
                 185,
                 18,
                 self.diag.ping.get(i).map(String::as_str).unwrap_or("—"),
             )
         }
-        c.label(26,557,798,14,"ICMP до DNS-серверов. Нет ответа — возможна фильтрация. Эти данные не влияют на выбор профиля.");
+        c.label(26,488,864,14,"ICMP до DNS-серверов. Нет ответа — возможна фильтрация. Эти данные не влияют на выбор профиля.");
         c.label(
             26,
-            583,
-            798,
+            515,
+            864,
             14,
             "HTTP 404 означает, что сервер ответил, но ресурс не найден. Это не ошибка TLS.",
         );
         c.button(
-            567,
-            617,
+            631,
+            555,
             257,
             39,
             if self.probing.is_some() {

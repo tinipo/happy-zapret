@@ -39,10 +39,11 @@ impl Page {
         match self {
             Compact => (430, 322),
             Toast => (418, 210),
-            Main | Settings | Setup | Updates | Folders | Details | Diag | Table => (850, 672),
+            Main | Settings | Setup | Updates | Folders | Details | Diag | Table => (912, 608),
         }
     }
 }
+const PROFILE_ROWS: usize = 12;
 const SERVICES: [&str; 3] = ["YouTube", "Discord", "Cloudflare"];
 fn val(n: i32) -> String {
     if n < 0 {
@@ -323,9 +324,9 @@ impl App {
     }
     fn main_art(&self, c: &mut Canvas) {
         if self.look.art == 0 {
-            self.art_at(c, 587, 78, 196)
+            self.art_at(c, 646, 68, 204)
         } else {
-            self.art_at(c, 590, 86, 180)
+            self.art_at(c, 652, 71, 192)
         }
     }
     fn render(&self, c: &mut Canvas, page: Page) {
@@ -348,20 +349,20 @@ impl App {
                 self.stars(c, 25, 9, 34);
                 c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
                 c.text(229, 17, 85, 14, &format!("v{VERSION}"), 187, true, false, 0);
-                c.button(420, 9, 164, 34, "Выбрать папку…", "folders", 2);
-                c.button(602, 9, 119, 34, "Настройки", "settings", 2);
-                c.button(738, 7, 40, 38, "─", "min", 2);
-                c.fill(26, 55, 798, 1, 80);
+                c.button(482, 9, 164, 34, "Выбрать папку…", "folders", 2);
+                c.button(664, 9, 119, 34, "Настройки", "settings", 2);
+                c.button(800, 7, 40, 38, "─", "min", 2);
+                c.fill(24, 55, 864, 1, 80);
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
-                c.t(388, 83, 92, 14, &clock()[6..]);
-                c.button(338, 123, 133, 36, "Замеры  →", "details", 0);
-                self.profile_title(c, 23, 105, 290, 65);
-                c.label(28, 181, 290, 18, g);
-                self.meter(c, 338, 174, 133);
+                c.t(440, 72, 92, 14, &clock()[6..]);
+                c.button(376, 112, 133, 36, "Замеры  →", "details", 0);
+                self.profile_title(c, 23, 95, 290, 65);
+                c.label(28, 167, 290, 18, g);
+                self.meter(c, 376, 162, 133);
                 if !self.when.is_empty() {
                     c.text(
                         29,
-                        222,
+                        207,
                         390,
                         13,
                         &format!("Медиана HTTPS   /   {}", self.when),
@@ -372,13 +373,13 @@ impl App {
                     )
                 }
                 if let Some(tag) = &self.release {
-                    c.fill(563, 94, 243, 133, 18);
-                    c.fill(563, 94, 243, 1, 145);
-                    c.text(578, 107, 190, 13, "ОБНОВЛЕНИЕ", 198, true, false, 0);
-                    c.button(766, 96, 38, 34, "↗", "releases", 2);
+                    c.fill(622, 86, 243, 133, 18);
+                    c.fill(622, 86, 243, 1, 145);
+                    c.text(637, 99, 190, 13, "ОБНОВЛЕНИЕ", 198, true, false, 0);
+                    c.button(825, 88, 38, 34, "↗", "releases", 2);
                     c.text(
-                        578,
-                        134,
+                        637,
+                        126,
                         214,
                         17,
                         &format!("happy zapret {tag}"),
@@ -388,8 +389,8 @@ impl App {
                         0,
                     );
                     c.button(
-                        578,
-                        172,
+                        637,
+                        164,
                         133,
                         38,
                         if busy {
@@ -400,13 +401,13 @@ impl App {
                         if busy { "" } else { "self" },
                         1,
                     );
-                    c.button(714, 172, 79, 38, "Позже", "later", 2);
+                    c.button(773, 164, 79, 38, "Позже", "later", 2);
                 } else {
                     self.main_art(c);
                 }
                 let focus = self.look.art == 0 && self.release.is_none();
-                for x in if focus { [576, 778] } else { [547, 812] } {
-                    for y in if focus { [59, 238] } else { [67, 234] } {
+                for x in if focus { [628, 860] } else { [612, 876] } {
+                    for y in [56, 226] {
                         c.t(x, y, 13, 14, "+")
                     }
                 }
@@ -418,12 +419,12 @@ impl App {
                     .unwrap_or(1)
                     .max(1);
                 for (i, s) in self.data[..3].iter().enumerate() {
-                    let x = 26 + 270 * i as i32;
-                    c.fill(x, 267, 258, 154, 12);
-                    c.fill(x, 267, 258, 1, 100);
+                    let x = 24 + 292 * i as i32;
+                    c.fill(x, 248, 280, 136, 12);
+                    c.fill(x, 248, 280, 1, 100);
                     c.text(
                         x + 11,
-                        279,
+                        257,
                         127,
                         15,
                         &SERVICES[i].to_uppercase(),
@@ -433,8 +434,8 @@ impl App {
                         0,
                     );
                     c.text(
-                        x + 176,
-                        280,
+                        x + 197,
+                        258,
                         70,
                         13,
                         &format!(
@@ -459,10 +460,10 @@ impl App {
                         false,
                         2,
                     );
-                    c.t(x + 10, 316, 134, 26, &unit(med(s)));
+                    c.t(x + 10, 294, 134, 26, &unit(med(s)));
                     c.text(
                         x + 11,
-                        384,
+                        352,
                         200,
                         13,
                         &format!(
@@ -482,8 +483,8 @@ impl App {
                     let bars = s.len() as i32;
                     for (j, &v) in s.iter().enumerate() {
                         let j = j as i32;
-                        let xx = x + 151 + j * 96 / bars;
-                        let dx = (j + 1) * 96 / bars - j * 96 / bars;
+                        let xx = x + 158 + j * 112 / bars;
+                        let dx = (j + 1) * 112 / bars - j * 112 / bars;
                         let h = bar_height(v, max_delay);
                         let h = if self.look.motion {
                             (h as f32
@@ -492,23 +493,23 @@ impl App {
                         } else {
                             h
                         };
-                        c.fill(xx, 321, dx - 3, 44, 22);
+                        c.fill(xx, 293, dx - 3, 44, 22);
 
                         if v < 0 {
-                            c.fill(xx, 362, dx - 3, 3, 95)
+                            c.fill(xx, 334, dx - 3, 3, 95)
                         } else {
-                            c.fill(xx, 365 - h, dx - 3, h, 238)
+                            c.fill(xx, 337 - h, dx - 3, h, 238)
                         }
-                        c.target(xx, 321, dx, 44, &format!("bar{i}:{v}"))
+                        c.target(xx, 293, dx, 44, &format!("bar{i}:{v}"))
                     }
                 }
-                c.fill(26, 435, 798, 56, 13);
-                c.text(42, 445, 180, 15, "TGWSPROXY", 255, true, true, 0);
-                c.text(42, 466, 310, 12, &self.tg_version, 215, true, false, 0);
-                c.label(288, 450, 410, 14, &self.tg_status);
+                c.fill(24, 396, 864, 48, 13);
+                c.text(42, 400, 180, 15, "TGWSPROXY", 255, true, true, 0);
+                c.text(42, 421, 310, 12, &self.tg_version, 232, true, false, 0);
+                c.label(300, 411, 462, 14, &self.tg_status);
                 c.button(
-                    711,
-                    444,
+                    773,
+                    402,
                     106,
                     38,
                     if self.tg_version.contains("доступна") {
@@ -536,8 +537,8 @@ impl App {
                     });
                 c.label(
                     26,
-                    508,
-                    713,
+                    456,
+                    778,
                     15,
                     if c.hot == "rating" {
                         "Качество из 100 · выше лучше. Исходный балл — в замерах."
@@ -545,36 +546,36 @@ impl App {
                         info.as_deref().unwrap_or(&self.status)
                     },
                 );
-                c.text(755, 508, 68, 15, &pct, 255, true, false, 2);
-                prog(c, 26, 550, 798, n);
+                c.text(819, 456, 68, 15, &pct, 255, true, false, 2);
+                prog(c, 24, 490, 864, n);
                 c.button(
-                    26,
-                    574,
-                    254,
+                    24,
+                    512,
+                    278,
                     42,
                     "Проверить сейчас",
                     if busy { "" } else { "check" },
                     1,
                 );
                 if busy {
-                    c.button(292, 574, 266, 42, "Отменить", "cancel", 0)
+                    c.button(314, 512, 284, 42, "Отменить", "cancel", 0)
                 } else {
-                    c.button(292, 574, 215, 42, "Подобрать профиль", "scan", 0);
-                    c.button(514, 574, 44, 42, "", "history", 0);
+                    c.button(314, 512, 232, 42, "Подобрать профиль", "scan", 0);
+                    c.button(554, 512, 44, 42, "", "history", 0);
                     for i in -12i32..=12 {
                         let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
-                        for y in [595 - h, 595 + h] {
-                            c.fill(536 + i, y, 1, 2, 238)
+                        for y in [533 - h, 533 + h] {
+                            c.fill(576 + i, y, 1, 2, 238)
                         }
                         if i.abs() < 4 {
-                            c.fill(536 + i, 592, 1, 7, 245)
+                            c.fill(576 + i, 530, 1, 7, 245)
                         }
                     }
                 }
                 c.button(
-                    570,
-                    574,
-                    254,
+                    610,
+                    512,
+                    278,
                     42,
                     "Обновления",
                     if busy { "" } else { "updates" },
@@ -582,7 +583,7 @@ impl App {
                 );
                 c.button(
                     15,
-                    625,
+                    561,
                     141,
                     39,
                     if self.auto {
@@ -593,9 +594,9 @@ impl App {
                     "auto",
                     2,
                 );
-                c.button(209, 625, 95, 39, "Журнал ↗", "log", 2);
-                c.button(385, 625, 142, 39, "Папка zapret ↗", "root", 2);
-                c.button(632, 625, 202, 39, "Убрать старые сборки", "clean", 2);
+                c.button(227, 561, 95, 39, "Журнал ↗", "log", 2);
+                c.button(416, 561, 142, 39, "Папка zapret ↗", "root", 2);
+                c.button(696, 561, 202, 39, "Убрать старые сборки", "clean", 2);
             }
             Toast => {
                 c.target(0, 0, 418, 210, "open");
@@ -654,8 +655,8 @@ impl App {
             Setup => {
                 c.icon(24, 11, 32);
                 c.text(67, 15, 173, 17, NAME, 255, true, true, 0);
-                c.t(592, 17, 168, 14, &format!("SETUP  /  {VERSION}"));
-                c.fill(26, 55, 798, 1, 80);
+                c.t(636, 17, 168, 14, &format!("SETUP  /  {VERSION}"));
+                c.fill(24, 55, 864, 1, 80);
                 let upgrade = exe().exists();
                 let verb = if !upgrade {
                     "Установить"
@@ -669,7 +670,7 @@ impl App {
                 } else {
                     format!("{verb} happy zapret")
                 };
-                c.text(24, 107, 592, 30, &head, 255, false, true, 0);
+                c.text(24, 96, 636, 30, &head, 255, false, true, 0);
                 let lines = if self.installed {
                     ["Ярлыки добавлены на рабочий стол", "и в меню «Пуск»."]
                 } else if upgrade {
@@ -684,22 +685,22 @@ impl App {
                     ]
                 };
                 for (i, t) in lines.iter().enumerate() {
-                    c.label(27, 171 + i as i32 * 21, 503, 15, t)
+                    c.label(27, 154 + i as i32 * 21, 503, 15, t)
                 }
                 if let Some(art) = &self.art {
-                    c.girl(art, 578, 81, self.frame, 186);
+                    c.girl(art, 646, 68, self.frame, 204);
                 }
-                for x in [542, 808] {
-                    for y in [65, 239] {
+                for x in [612, 876] {
+                    for y in [56, 226] {
                         c.t(x, y, 14, 14, "+")
                     }
                 }
-                c.fill(26, 276, 798, 84, 13);
-                c.t(39, 291, 542, 13, "ZAPRET   /   ИСТОЧНИК СБОРКИ");
+                c.fill(24, 248, 864, 74, 13);
+                c.t(39, 259, 592, 13, "ZAPRET   /   ИСТОЧНИК СБОРКИ");
                 c.label(
                     39,
-                    319,
-                    570,
+                    286,
+                    636,
                     14,
                     if self.choice.is_empty() {
                         "Скачать zapret 2.0.0 с GitHub"
@@ -707,11 +708,11 @@ impl App {
                         &self.choice
                     },
                 );
-                c.button(664, 299, 143, 39, "Изменить…", "folders", 0);
+                c.button(728, 266, 143, 39, "Изменить…", "folders", 0);
                 c.button(
-                    26,
-                    380,
-                    393,
+                    24,
+                    340,
+                    426,
                     41,
                     if self.auto {
                         "[×]  Запускать при входе"
@@ -723,9 +724,9 @@ impl App {
                 );
                 let exists = tgpath().exists();
                 c.button(
-                    431,
-                    380,
-                    393,
+                    462,
+                    340,
+                    426,
                     41,
                     if exists {
                         "[+]  TGWSProxy уже есть"
@@ -737,14 +738,14 @@ impl App {
                     if exists { "" } else { "proxy" },
                     0,
                 );
-                c.label(27,450,798,14,"Установка в Program Files. Windows запросит права для настройки двух задач запуска");
-                c.label(27, 473, 798, 14, "и подбора профиля.");
-                c.label(27, 521, 798, 14, &self.status);
-                prog(c, 26, 562, 798, n);
-                c.t(27, 619, 230, 13, "WINDOWS x64");
+                c.label(27,406,864,14,"Установка в Program Files. Windows запросит права для настройки двух задач запуска");
+                c.label(27, 427, 864, 14, "и подбора профиля.");
+                c.label(27, 467, 864, 14, &self.status);
+                prog(c, 24, 505, 864, n);
+                c.t(27, 556, 230, 13, "WINDOWS x64");
                 c.button(
-                    514,
-                    602,
+                    578,
+                    542,
                     310,
                     44,
                     &format!(
@@ -763,26 +764,26 @@ impl App {
             }
             Updates => {
                 c.t(24, 16, 300, 16, "ОБНОВЛЕНИЯ");
-                c.fill(24, 55, 802, 1, 80);
-                c.t(24, 100, 475, 24, &format!("happy zapret   /   v{VERSION}"));
-                c.label(24, 154, 802, 14, &self.status);
+                c.fill(24, 55, 864, 1, 80);
+                c.t(24, 84, 475, 24, &format!("happy zapret   /   v{VERSION}"));
+                c.label(24, 134, 864, 14, &self.status);
                 if busy {
-                    prog(c, 24, 198, 802, n);
-                    c.button(24, 226, 395, 48, "Обновляю…", "", 1)
+                    prog(c, 24, 172, 864, n);
+                    c.button(24, 195, 426, 48, "Обновляю…", "", 1)
                 } else if let Some(tag) = &self.release {
-                    c.button(24, 226, 395, 48, &format!("Обновить до {tag}"), "self", 1)
+                    c.button(24, 195, 426, 48, &format!("Обновить до {tag}"), "self", 1)
                 } else if self.lookup.is_some() {
-                    c.button(24, 226, 395, 48, "Проверяю…", "", 1)
+                    c.button(24, 195, 426, 48, "Проверяю…", "", 1)
                 } else {
-                    c.button(24, 226, 395, 48, "Проверить версию", "lookup", 1)
+                    c.button(24, 195, 426, 48, "Проверить версию", "lookup", 1)
                 }
-                c.button(431, 226, 395, 48, "Релизы на GitHub ↗", "releases", 0);
-                c.fill(24, 299, 802, 1, 80);
-                c.t(24, 326, 722, 13, "SHA-256  /  для установки из файла");
+                c.button(462, 195, 426, 48, "Релизы на GitHub ↗", "releases", 0);
+                c.fill(24, 271, 864, 1, 80);
+                c.t(24, 300, 722, 13, "SHA-256  /  для установки из файла");
                 c.button(
                     24,
-                    395,
-                    565,
+                    346,
+                    612,
                     48,
                     if self.hash.is_empty() {
                         "Вставить SHA-256 из буфера"
@@ -792,53 +793,53 @@ impl App {
                     "paste",
                     0,
                 );
-                c.button(601, 395, 225, 48, "Выбрать файл…", "local", 0);
+                c.button(648, 346, 240, 48, "Выбрать файл…", "local", 0);
                 c.label(
                     24,
-                    458,
+                    413,
                     798,
                     14,
                     "Сверьте SHA-256 установщика со значением из описания релиза.",
                 );
-                c.fill(24, 508, 802, 1, 80);
-                c.t(24, 548, 386, 16, "zapret  /  TGWSProxy");
+                c.fill(24, 454, 864, 1, 80);
+                c.t(24, 493, 386, 16, "zapret  /  TGWSProxy");
                 c.label(
                     24,
-                    584,
-                    395,
+                    529,
+                    426,
                     14,
                     &format!(
                         "zapret {}    ·    TGWSProxy {}",
                         self.version, self.tg_version
                     ),
                 );
-                c.button(431, 561, 395, 42, "Проверить компоненты", "latest", 0)
+                c.button(462, 505, 426, 42, "Проверить компоненты", "latest", 0)
             }
             Folders => {
                 c.t(26, 17, 460, 17, "ZAPRET   /   ВЫБОР ПАПКИ");
-                c.fill(26, 55, 798, 1, 80);
+                c.fill(24, 55, 864, 1, 80);
                 c.label(
                     26,
-                    90,
+                    80,
                     790,
                     14,
                     "Выберите найденную сборку или укажите её папку вручную.",
                 );
                 for (i, p) in self.dirs.iter().enumerate().skip(self.offset).take(8) {
                     c.button(
-                        26,
-                        142 + 51 * (i - self.offset) as i32,
-                        798,
-                        45,
+                        24,
+                        120 + 48 * (i - self.offset) as i32,
+                        864,
+                        42,
                         &p.display().to_string(),
                         &format!("dir{i}"),
                         0,
                     )
                 }
-                c.fill(26, 563, 798, 1, 80);
-                c.button(26, 595, 393, 42, "Обзор…", "browse", 1);
+                c.fill(24, 517, 864, 1, 80);
+                c.button(24, 542, 426, 42, "Обзор…", "browse", 1);
                 if self.setup {
-                    c.button(431, 595, 393, 42, "Скачать с GitHub", "download", 0)
+                    c.button(462, 542, 426, 42, "Скачать с GitHub", "download", 0)
                 }
             }
             Details => self.details(c),
@@ -862,10 +863,10 @@ impl App {
                     "{}    ·    {}–{} из {}",
                     self.history_stamp,
                     (self.offset + 1).min(self.rows.len()),
-                    (self.offset + 14).min(self.rows.len()),
+                    (self.offset + PROFILE_ROWS).min(self.rows.len()),
                     self.rows.len()
                 );
-                let xs = [26, 207, 299, 387, 488, 566, 646, 727];
+                let xs = [34, 235, 331, 427, 536, 624, 708, 792];
                 for (x, t) in xs.into_iter().zip([
                     "Профиль",
                     "YouTube",
@@ -878,7 +879,13 @@ impl App {
                 ]) {
                     c.text(x, 95, 98, 14, t, 207, true, false, 0)
                 }
-                for (i, (a, s)) in self.rows.iter().enumerate().skip(self.offset).take(14) {
+                for (i, (a, s)) in self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(self.offset)
+                    .take(PROFILE_ROWS)
+                {
                     let y = 120 + 34 * (i - self.offset) as i32;
                     let active = a == short(&self.profile.alt);
                     let hot = c.hot == format!("row{i}") || c.hot == format!("pick{i}");
@@ -891,9 +898,9 @@ impl App {
                         );
                     }
                     c.fill(
-                        16,
+                        24,
                         y,
-                        797,
+                        864,
                         33,
                         if hot {
                             52
@@ -906,12 +913,12 @@ impl App {
                         },
                     );
                     if !s[0].is_empty() {
-                        c.target(16, y, 797, 33, &format!("row{i}"));
+                        c.target(24, y, 864, 33, &format!("row{i}"));
                     }
                     c.t(
-                        26,
+                        34,
                         y + 6,
-                        178,
+                        197,
                         if a.len() > 16 { 13 } else { 15 },
                         &format!(
                             "{a}{}{}",
@@ -920,7 +927,7 @@ impl App {
                         ),
                     );
                     if s[0].is_empty() {
-                        c.text(207, y + 6, 200, 15, "not tested", 170, true, false, 0);
+                        c.text(235, y + 6, 200, 15, "not tested", 170, true, false, 0);
                     } else {
                         for j in 0..3 {
                             c.t(
@@ -935,13 +942,13 @@ impl App {
                                 ),
                             )
                         }
-                        c.t(488, y + 6, 76, 15, &val(delta(&s[2], true)));
-                        c.t(566, y + 6, 85, 15, &stability(s));
-                        c.t(646, y + 6, 60, 15, &val(quality(s)));
+                        c.t(536, y + 6, 76, 15, &val(delta(&s[2], true)));
+                        c.t(624, y + 6, 85, 15, &stability(s));
+                        c.t(708, y + 6, 60, 15, &val(quality(s)));
                     }
                     let pick = format!("pick{i}");
                     c.button(
-                        711,
+                        783,
                         y + 2,
                         99,
                         29,
@@ -956,24 +963,24 @@ impl App {
                         if i == 0 { 1 } else { 2 },
                     )
                 }
-                c.label(25, 65, 677, 14, &hint);
-                if self.rows.len() > 14 {
+                c.label(25, 65, 748, 14, &hint);
+                if self.rows.len() > PROFILE_ROWS {
                     if self.offset > 0 {
-                        c.button(712, 62, 46, 26, "↑", "prevrows", 0);
+                        c.button(788, 62, 46, 26, "↑", "prevrows", 0);
                     }
-                    if self.offset + 14 < self.rows.len() {
-                        c.button(765, 62, 46, 26, "↓", "nextrows", 0);
+                    if self.offset + PROFILE_ROWS < self.rows.len() {
+                        c.button(842, 62, 46, 26, "↓", "nextrows", 0);
                     }
                 }
-                c.label(24,602,808,13,"★ Финалист   ·   ! Есть ошибки   ·   Колесо мыши — прокрутка   ·   Нажмите на строку для подробностей.");
+                c.label(24,534,864,13,"★ Финалист   ·   ! Есть ошибки   ·   Колесо мыши — прокрутка   ·   Нажмите на строку для подробностей.");
                 c.label(
                     24,
-                    633,
+                    566,
                     505,
                     14,
                     &format!("При закрытии останется {}", short(&self.profile.alt)),
                 );
-                c.button(640, 628, 184, 34, "Оставить текущий", "close", 0)
+                c.button(704, 560, 184, 34, "Оставить текущий", "close", 0)
             }
         }
     }
@@ -1229,7 +1236,7 @@ pub fn run(mode: &str) -> Result<()> {
                 }
                 WM_MOUSEWHEEL => {
                     let max = match page {
-                        Table => app.rows.len().saturating_sub(14),
+                        Table => app.rows.len().saturating_sub(PROFILE_ROWS),
                         Folders => app.dirs.len().saturating_sub(8),
                         _ => 0,
                     };
@@ -1437,6 +1444,12 @@ fn previews() {
         a.render(&mut c, page);
         assert!(!c.hits.is_empty());
         c.snap(name);
+        if page == Table && a.rows.len() > PROFILE_ROWS {
+            a.offset = PROFILE_ROWS;
+            a.render(&mut c, page);
+            c.snap("compare2");
+            a.offset = 0;
+        }
         if page == Main {
             for frame in 0..8 {
                 a.frame = frame;
@@ -1497,12 +1510,12 @@ fn stars_inside_corners() {
     let mut a = App::new(false);
     a.look.art = 1;
     a.look.motion = true;
-    let mut c = Canvas::new(850, 672);
+    let mut c = Canvas::scaled(912, 608, 1.);
     for i in 0..80 {
         c.start();
         a.art_time = i as f64 / 10.;
         a.main_art(&mut c);
-        assert!(c.inside(554, 80, 818, 244));
+        assert!(c.inside(616, 66, 880, 236));
     }
 }
 
@@ -1516,7 +1529,7 @@ fn bar_height(v: i32, max: i32) -> i32 {
 #[test]
 fn shared_scale() {
     let mut a = App::new(true);
-    let mut c = Canvas::new(850, 672);
+    let mut c = Canvas::new(912, 608);
     for n in [0, 3, 5, 10] {
         for series in &mut a.data[..3] {
             *series = vec![120; n]
@@ -1552,7 +1565,7 @@ fn no_auto_update_when_disabled_or_hidden() {
 #[test]
 fn eye_history() {
     let mut a = App::new(true);
-    let mut c = Canvas::new(850, 672);
+    let mut c = Canvas::new(912, 608);
     a.setup = false;
     a.render(&mut c, Main);
     assert!(c.hits.iter().any(|(_, id)| id == "history"));
@@ -1599,7 +1612,7 @@ fn eye_history() {
     let all: Vec<_> = (1..=24).map(|i| format!("general (ALT{i})")).collect();
     a.populate_history(&all, "", String::new());
     a.act(null_mut(), "nextrows").unwrap();
-    assert_eq!(a.offset, 10);
+    assert_eq!(a.offset, PROFILE_ROWS);
     a.act(null_mut(), "prevrows").unwrap();
     assert_eq!(a.offset, 0);
     a.data = Series::default();
@@ -1613,7 +1626,7 @@ fn animation_during_drag() {
         let h = create("HappyZapret.HiddenDragTest", false);
         assert!(!h.is_null());
         let mut drag = Drag::default();
-        let mut c = Canvas::new(850, 672);
+        let mut c = Canvas::new(912, 608);
         let mut app = App::new(true);
         app.look = Look::default();
         app.art = Some(Art::load());
@@ -1681,5 +1694,137 @@ fn navigation_preserves_window() {
             }
         }
         DestroyWindow(h);
+    }
+}
+
+#[test]
+fn layout_matrix() {
+    let mut a = App::new(true);
+    a.look = Look::default();
+    a.art = Some(Art::load());
+    a.alt = "FAKE TLS AUTO ALT4".into();
+    a.profile.alt = format!("general ({})", a.alt);
+    a.data=parse("ALT|10|122,153,149,201,125,133,109,263,150,129|166,188,153,161,156,139,145,194,163,170|61,62,70,59,61,65,58,60,67,61|502|312|544|332|335|366|272|231|599");
+    a.when = "24.12 16:04:51".into();
+    a.reveal = Instant::now() - ms(900);
+    a.progress = 100;
+    a.status = "Все тесты пройдены".into();
+    a.history_stamp = "Последнее сравнение   /   24.12 16:04:51".into();
+    a.rows = (0..24)
+        .map(|i| {
+            (
+                if i == 0 {
+                    a.alt.clone()
+                } else {
+                    format!("ALT{i}")
+                },
+                a.data.clone(),
+            )
+        })
+        .collect();
+    a.dirs = (0..8)
+        .map(|i| P::from(format!("C:/zapret/profile-{i}")))
+        .collect();
+    for scale in [1., 1.25, 1.5, 2.] {
+        for page in [
+            Main, Settings, Details, Diag, Table, Updates, Folders, Setup, Compact, Toast,
+        ] {
+            let (w, h) = page.size();
+            let mut c = Canvas::scaled(w, h, scale);
+            a.offset = 0;
+            a.render(&mut c, page);
+            for (r, id) in &c.hits {
+                assert!(
+                    r.left >= 0
+                        && r.top >= 0
+                        && r.right <= (w as f64 * scale).round() as i32
+                        && r.bottom <= (h as f64 * scale).round() as i32,
+                    "{id} {scale}"
+                );
+                if !id.is_empty() && !id.starts_with("row") {
+                    assert_eq!(c.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2), *id);
+                }
+            }
+            if page == Table {
+                assert_eq!(
+                    c.hits
+                        .iter()
+                        .filter(|(_, key)| key.starts_with("row"))
+                        .count(),
+                    PROFILE_ROWS
+                );
+                assert!(c.hits.iter().any(|(_, key)| key == "nextrows"));
+                a.offset = PROFILE_ROWS;
+                a.render(&mut c, page);
+                assert!(c.hits.iter().any(|(_, key)| key == "row23"));
+                assert!(!c.hits.iter().any(|(_, key)| key == "nextrows"));
+                assert!(c.hits.iter().any(|(_, key)| key == "prevrows"));
+                a.offset = 0;
+            }
+            if page == Details {
+                assert_eq!(
+                    c.hits
+                        .iter()
+                        .filter(|(_, key)| key.starts_with("metric"))
+                        .count(),
+                    12
+                );
+            }
+            if scale == 1.5 && page == Table {
+                c.snap("table150");
+            }
+            if scale == 1.25 && page == Main {
+                c.snap("main125");
+            }
+            if scale == 1. && page == Table {
+                c.snap("last12");
+            }
+        }
+    }
+}
+#[test]
+fn art_size_comparison() {
+    let art = Art::load();
+    for frame in 0..8 {
+        let mut c = Canvas::scaled(1040, 244, 1.);
+        c.start();
+        for (i, w) in [180, 196, 204, 216].into_iter().enumerate() {
+            let x = i as i32 * 260;
+            c.girl(&art, x + (260 - w) / 2, 100 - w * 5 / 12, frame, w);
+            c.text(
+                x,
+                204,
+                260,
+                16,
+                &format!("{w} × {}", w * 5 / 6),
+                255,
+                true,
+                false,
+                1,
+            );
+        }
+        c.snap(&format!("art-options-{frame}"));
+    }
+}
+
+#[test]
+fn hero_stays_in_frame() {
+    let mut app = App::new(true);
+    app.look = Look::default();
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut c = Canvas::scaled(912, 608, scale);
+        for kind in [0, 2] {
+            app.look.art = kind;
+            app.art = Some(if kind == 0 { Art::load() } else { Art::mask() });
+            for frame in 0..if kind == 0 { 8 } else { 1 } {
+                c.start();
+                app.frame = frame;
+                app.main_art(&mut c);
+                assert!(
+                    c.inside(618, 66, 880, 236),
+                    "art {kind} frame {frame} scale {scale}"
+                );
+            }
+        }
     }
 }

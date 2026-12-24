@@ -111,25 +111,25 @@ impl App {
     fn appearance(&self, c: &mut Canvas) {
         c.icon(22, 9, 32);
         c.t(65, 17, 300, 17, "ОФОРМЛЕНИЕ");
-        c.fill(24, 56, 802, 1, 80);
-        c.text(25, 75, 412, 24, "Внешний вид", 255, false, true, 0);
-        c.label(26, 121, 432, 14, "Общие настройки окна и уведомления");
+        c.fill(24, 56, 864, 1, 80);
+        c.text(25, 68, 412, 24, "Внешний вид", 255, false, true, 0);
+        c.label(26, 112, 462, 14, "Общие настройки окна и уведомления");
         for (i, s) in ["Блюр", "Стекло", "Тёмный"].iter().enumerate() {
             c.button(
-                25 + 143 * i as i32,
-                172,
-                132,
+                25 + 152 * i as i32,
+                151,
+                141,
                 40,
                 s,
                 &format!("bg{i}"),
                 if self.glass == i { 1 } else { 0 },
             );
         }
-        c.label(26, 243, 165, 16, "Прозрачность");
+        c.label(26, 219, 165, 16, "Прозрачность");
         let enabled = self.glass != 2;
         c.button(
-            294,
-            236,
+            321,
+            212,
             36,
             32,
             "−",
@@ -137,8 +137,8 @@ impl App {
             0,
         );
         c.text(
-            332,
-            242,
+            359,
+            218,
             71,
             15,
             &if enabled {
@@ -152,18 +152,18 @@ impl App {
             1,
         );
         c.button(
-            407,
-            236,
+            434,
+            212,
             36,
             32,
             "+",
             if enabled { "opacity-" } else { "" },
             0,
         );
-        c.label(26, 306, 190, 16, "Размытие");
+        c.label(26, 271, 190, 16, "Размытие");
         c.button(
-            226,
-            298,
+            253,
+            263,
             217,
             36,
             if self.glass != 0 {
@@ -174,15 +174,19 @@ impl App {
             if self.glass == 0 { "blur" } else { "" },
             0,
         );
-        self.art_at(c, 552, 90, 220);
-        for x in [495, 807] {
-            for y in [75, 266] {
+        if self.look.art == 0 {
+            self.art_at(c, 591, 73, 204)
+        } else {
+            self.art_at(c, 597, 76, 192)
+        }
+        for x in [556, 816] {
+            for y in [59, 234] {
                 c.t(x, y, 15, 14, "+")
             }
         }
-        c.button(497, 298, 327, 36, "Пример уведомления", "sample", 0);
-        c.fill(24, 365, 802, 1, 75);
-        c.t(26, 390, 270, 14, "АНИМАЦИЯ");
+        c.button(498, 263, 390, 36, "Пример уведомления", "sample", 0);
+        c.fill(24, 321, 864, 1, 75);
+        c.t(26, 339, 270, 14, "АНИМАЦИЯ");
         for (i, (text, id)) in [
             ("Pursuer", "art0"),
             ("Звёзды", "art1"),
@@ -193,9 +197,9 @@ impl App {
         .enumerate()
         {
             c.button(
-                24 + 203 * i as i32,
-                425,
-                193,
+                24 + 219 * i as i32,
+                371,
+                207,
                 36,
                 text,
                 id,
@@ -204,8 +208,8 @@ impl App {
         }
         c.button(
             24,
-            479,
-            802,
+            420,
+            864,
             40,
             if self.auto_update {
                 "[×]  Автообновление при открытии окна"
@@ -217,8 +221,8 @@ impl App {
         );
         c.button(
             24,
-            531,
-            394,
+            472,
+            426,
             38,
             if self.look.motion {
                 "[×]  Плавные эффекты"
@@ -229,9 +233,9 @@ impl App {
             0,
         );
         c.button(
-            432,
-            531,
-            394,
+            462,
+            472,
+            426,
             38,
             if self.look.compact {
                 "[×]  Компактное окно"
@@ -241,8 +245,8 @@ impl App {
             "compact",
             0,
         );
-        c.button(24, 608, 165, 39, "Сбросить вид", "defaults", 2);
-        c.button(637, 608, 189, 39, "Готово", "close", 1);
+        c.button(24, 548, 165, 39, "Сбросить вид", "defaults", 2);
+        c.button(699, 548, 189, 39, "Готово", "close", 1);
     }
     fn compact_view(&self, c: &mut Canvas) {
         self.stars(c, 15, 9, 29);

@@ -408,8 +408,11 @@ impl App {
                 self.page = Details
             }
             "history" => self.table(),
-            "prevrows" => self.offset = self.offset.saturating_sub(14),
-            "nextrows" => self.offset = (self.offset + 14).min(self.rows.len().saturating_sub(14)),
+            "prevrows" => self.offset = self.offset.saturating_sub(PROFILE_ROWS),
+            "nextrows" => {
+                self.offset =
+                    (self.offset + PROFILE_ROWS).min(self.rows.len().saturating_sub(PROFILE_ROWS))
+            }
             "diag" => {
                 self.selected = None;
                 self.page = Diag
