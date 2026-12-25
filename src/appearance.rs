@@ -247,18 +247,9 @@ impl App {
         c.button(164, 6, 110, 40, "Развернуть", "expand", 2);
         c.button(277, 6, 40, 40, "⚙", "settings", 2);
         c.fill(18, 51, 394, 1, 80);
-        self.profile_title(c, 18, 63, 149, 40);
-        self.meter(c, 172, 68, 112);
+        self.compact_metrics(c);
         self.art_at(c, 303, 58, 98);
-        c.label(20, 113, 280, 16, grade(&self.data));
-        for (i, n) in SERVICES.iter().enumerate() {
-            let x = 18 + i as i32 * 134;
-            c.fill(x, 151, 126, 60, 17);
-            c.t(x + 8, 156, 115, 13, n);
-            c.t(x + 8, 178, 115, 18, &unit(med(&self.data[i])));
-        }
-        c.label(18, 220, 395, 14, &self.status);
-        prog(c, 18, 249, 394, self.progress);
+        self.compact_status(c);
         c.button(
             18,
             266,

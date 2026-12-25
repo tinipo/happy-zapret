@@ -124,6 +124,7 @@ struct App {
     job: String,
     work: Option<JoinHandle<Result<()>>>,
     revision: u64,
+    report_id: u64,
     tick: usize,
     frame: usize,
     release: Option<String>,
@@ -299,6 +300,7 @@ impl App {
             job: String::new(),
             work: None,
             revision: 0,
+            report_id: 0,
             tick: 0,
             frame: 0,
             release: None,
@@ -321,17 +323,22 @@ impl App {
         a
     }
     fn apply(&mut self, s: &str) {
-        self.revision = self.revision.wrapping_add(1);
+        self.report_id = self.report_id.wrapping_add(1);
         let mut l = s.lines();
         self.progress = l.next().unwrap_or("0").parse().unwrap_or(0);
         self.status = l.next().unwrap_or("").into();
         self.fresh_measurement = false;
         if let Some(row) = l.next().filter(|s| s.contains('|')) {
-            self.alt = row.split('|').next().unwrap().into();
-            self.data = parse(row);
-            self.fresh_measurement = !self.data[0].is_empty();
-            self.reveal = Instant::now();
-            self.when = l.next().unwrap_or_default().into()
+            let alt = row.split('|').next().unwrap();
+            let data = parse(row);
+            let when = l.next().unwrap_or_default();
+            self.fresh_measurement = !data[0].is_empty();
+            if self.alt != alt || self.data != data || self.when != when {
+                self.alt = alt.into();
+                self.data = data;
+                self.reveal = Instant::now();
+                self.when = when.into();
+            }
         }
     }
     fn table(&mut self) {
@@ -463,16 +470,306 @@ impl App {
         }
         region
     }
-    fn render(&self, c: &mut Canvas, page: Page) {
-        c.start();
-        let busy = self.work.is_some();
+    fn main_status(&self, c: &mut Canvas) {
         let n = self.progress;
         let pct = if n < 0 {
             "[ ! ]".into()
         } else {
             format!("{n}%")
         };
+        let info = c
+            .hot
+            .strip_prefix("bar")
+            .and_then(|s| s.split_once(':'))
+            .map(|(i, x)| {
+                format!(
+                    "{}  /  {}",
+                    SERVICES[i.parse::<usize>().unwrap()],
+                    if x == "-1" {
+                        "Ошибка".to_owned()
+                    } else {
+                        format!("{x} мс")
+                    }
+                )
+            });
+        c.label(
+            26,
+            456,
+            if self.timer.seconds().is_some() {
+                700
+            } else {
+                778
+            },
+            15,
+            if c.hot == "rating" {
+                "Качество из 100 · выше лучше. Исходный балл — в замерах."
+            } else {
+                info.as_deref().unwrap_or(&self.status)
+            },
+        );
+        self.timer.draw(c);
+        c.text(834, 456, 53, 15, &pct, 255, true, false, 2);
+        prog(c, 24, 490, 864, n);
+    }
+    fn expected_samples(&self) -> Option<usize> {
+        if self.work.is_none() || self.progress >= 100 {
+            None
+        } else if matches!(self.job.as_str(), "scan" | "check") && self.status.contains("из 10") {
+            Some(10)
+        } else if self.job == "scan" && self.progress < 64 {
+            Some(3)
+        } else {
+            Some(5)
+        }
+    }
+    fn main_metrics(&self, c: &mut Canvas) {
         let g = grade(&self.data);
+        self.profile_title(c, 23, 95, 290, 65);
+        c.label(28, 167, 290, 18, g);
+        self.meter(c, 376, 162, 133);
+        if !self.when.is_empty() {
+            c.text(
+                29,
+                207,
+                390,
+                13,
+                &format!("Медиана HTTPS   /   {}", self.when),
+                195,
+                true,
+                false,
+                0,
+            )
+        }
+        for (i, s) in self.data[..3].iter().enumerate() {
+            let x = 24 + 292 * i as i32;
+            c.fill(x, 248, 280, 136, 12);
+            c.fill(x, 248, 280, 1, 100);
+            c.text(x + 11, 257, 127, 15, SERVICES[i], 255, true, true, 0);
+            c.text(
+                x + 197,
+                258,
+                70,
+                13,
+                &format!(
+                    "{} / {}",
+                    s.iter().filter(|x| **x >= 0).count(),
+                    self.expected_samples().unwrap_or(s.len().max(1))
+                ),
+                218,
+                true,
+                false,
+                2,
+            );
+            c.t(x + 10, 294, 134, 26, &unit(med(s)));
+            c.text(
+                x + 11,
+                352,
+                200,
+                13,
+                &format!(
+                    "{}   {}",
+                    if i == 2 {
+                        "Джиттер"
+                    } else {
+                        "Разброс"
+                    },
+                    unit(delta(s, i == 2))
+                ),
+                219,
+                true,
+                false,
+                0,
+            );
+            self.bars(c, i, true);
+        }
+    }
+    fn compact_metrics(&self, c: &mut Canvas) {
+        self.profile_title(c, 18, 63, 149, 40);
+        self.meter(c, 172, 68, 112);
+        c.label(20, 113, 280, 16, grade(&self.data));
+        for (i, n) in SERVICES.iter().enumerate() {
+            let x = 18 + i as i32 * 134;
+            c.fill(x, 151, 126, 60, 17);
+            c.t(x + 8, 156, 115, 13, n);
+            c.t(x + 8, 178, 115, 18, &unit(med(&self.data[i])));
+        }
+    }
+    fn compact_status(&self, c: &mut Canvas) {
+        c.label(18, 220, 395, 14, &self.status);
+        prog(c, 18, 249, 394, self.progress);
+    }
+    fn setup_status(&self, c: &mut Canvas) {
+        c.label(24, 467, 864, 14, &self.status);
+        prog(c, 24, 505, 864, self.progress);
+    }
+    fn toast_metrics(&self, c: &mut Canvas) {
+        let busy = self.work.is_some();
+        let g = grade(&self.data);
+        let progress = self.progress;
+        let show = self.fresh_measurement && progress > 0;
+        let name = self
+            .status
+            .strip_suffix(" · проверка сервисов")
+            .or_else(|| {
+                self.status
+                    .strip_prefix("Подбор ")
+                    .and_then(|s| s.split_once(" · ").map(|v| v.1))
+            })
+            .filter(|n| profile_id(n))
+            .unwrap_or(&self.alt);
+        let msg = self
+            .status
+            .strip_prefix(name)
+            .and_then(|s| s.strip_prefix(" · "))
+            .unwrap_or(&self.status);
+        let expected = msg
+            .rsplit_once(" из ")
+            .and_then(|(_, n)| n.parse::<usize>().ok())
+            .filter(|n| [2, 3, 5, 10].contains(n))
+            .unwrap_or(self.data[0].len());
+        let desc = if progress == 0 && self.status.contains("сеть") {
+            "Проверка начнётся после подключения".to_owned()
+        } else if progress == 100 && show {
+            let result = match msg {
+                "Все тесты пройдены" => "Все сервисы доступны",
+                other => other,
+            };
+            if result == g {
+                g.to_owned()
+            } else {
+                format!("{result} · {g}")
+            }
+        } else if msg.starts_with("YouTube ") {
+            "Завершаю замеры…".into()
+        } else if let Some(step) = msg.strip_prefix("Проверка · ") {
+            format!("Проверка сервисов · {step}")
+        } else if let Some(count) = msg
+            .strip_prefix("Подбор ")
+            .and_then(|s| s.split_once(" · "))
+        {
+            format!("Подбор профиля · {}", count.0)
+        } else {
+            msg.to_owned()
+        };
+        let done = progress == 100 && show;
+        let pct = if done {
+            format!("{} / 100", quality(&self.data))
+        } else if progress < 0 {
+            "[ × ]".into()
+        } else if progress == 0 {
+            "Ожидание".into()
+        } else {
+            format!("{progress}%")
+        };
+        c.text(222, 9, 165, 15, &pct, 245, true, true, 2);
+        c.text(18, 46, 279, 20, name, 255, true, true, 0);
+        for (i, v) in self.data[..3].iter().enumerate() {
+            let y = 76 + i as i32 * 21;
+            c.t(18, y, 94, 14, SERVICES[i]);
+
+            let n = if show { unit(med(v)) } else { "—".into() };
+            c.text(108, y, 64, 14, &n, 255, true, true, 2);
+            let delta = if show && v.len() >= 2 {
+                format!("{} {}", if i == 2 { "J" } else { "Δ" }, delta(v, i == 2))
+            } else {
+                "—".into()
+            };
+            c.text(180, y, 58, 14, &delta, 220, true, false, 2);
+            let ratio = if show {
+                format!(
+                    "{}/{}",
+                    v.iter().filter(|x| **x >= 0).count(),
+                    if done { v.len() } else { expected }
+                )
+            } else {
+                "—".into()
+            };
+            c.text(242, y, 52, 14, &ratio, 225, true, false, 2);
+        }
+        c.text(
+            18,
+            153,
+            410,
+            13,
+            &format!(
+                "TGWS  ·  {}",
+                if progress == 0 || self.tg_status.is_empty() || (busy && !self.proxy_fresh)
+                {
+                    "Ожидание"
+                } else {
+                    &self.tg_status
+                }
+            ),
+            207,
+            true,
+            false,
+            0,
+        );
+        c.text(
+            18,
+            176,
+            412,
+            if desc.chars().count() > 47 { 14 } else { 16 },
+            &desc,
+            255,
+            false,
+            true,
+            0,
+        );
+        if progress > 0 {
+            prog(c, 18, 206, 412, progress)
+        } else {
+            c.fill(18, 206, 412, 3, 44)
+        }
+    }
+    // The full and incremental paths use the same drawing functions. Clear the
+    // old text first, including space left by shorter numbers and profile names.
+    fn refresh_report(
+        &self,
+        c: &mut Canvas,
+        page: Page,
+        samples: bool,
+        mut present: impl FnMut(&Canvas, (i32, i32, i32, i32)),
+    ) {
+        let areas: &[_] = match page {
+            Main if samples => &[
+                (24, 452, 864, 43), (22, 94, 300, 103), (374, 159, 138, 38),
+                (26, 204, 397, 25), (24, 248, 864, 136),
+            ],
+            Main => &[(24, 452, 864, 43)],
+            Compact if samples => &[(17, 218, 398, 36), (16, 61, 285, 77), (18, 151, 394, 60)],
+            Compact => &[(17, 218, 398, 36)],
+            Setup => &[(23, 464, 867, 46)],
+            Toast => &[(221, 7, 168, 24), (16, 44, 282, 98), (16, 153, 416, 58)],
+            _ => unreachable!(),
+        };
+        for &(x, y, w, h) in areas {
+            c.fill(x, y, w, h, 0);
+        }
+        if samples && matches!(page, Main | Compact) {
+            // Profile ratings and bar hover values are registered by the shared renderer.
+            c.hits.retain(|(_, id)| id != "rating" && !id.starts_with("bar"));
+            if page == Main {
+                self.main_metrics(c);
+            } else {
+                self.compact_metrics(c);
+            }
+        }
+        match page {
+            Main => self.main_status(c),
+            Compact => self.compact_status(c),
+            Setup => self.setup_status(c),
+            Toast => self.toast_metrics(c),
+            _ => unreachable!(),
+        }
+        for &area in areas {
+            present(c, area);
+        }
+    }
+    fn render(&self, c: &mut Canvas, page: Page) {
+        c.start();
+        let busy = self.work.is_some();
+        let n = self.progress;
         if page != Toast {
             let close_x = page.size().0 - 65;
             c.window_button(close_x - 44, 6, 40, "min");
@@ -496,22 +793,7 @@ impl App {
                 c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
                 c.t(440, 72, 92, 14, &clock()[6..]);
                 c.button(376, 112, 133, 36, "Замеры  →", "details", 0);
-                self.profile_title(c, 23, 95, 290, 65);
-                c.label(28, 167, 290, 18, g);
-                self.meter(c, 376, 162, 133);
-                if !self.when.is_empty() {
-                    c.text(
-                        29,
-                        207,
-                        390,
-                        13,
-                        &format!("Медиана HTTPS   /   {}", self.when),
-                        195,
-                        true,
-                        false,
-                        0,
-                    )
-                }
+                self.main_metrics(c);
                 if let Some(tag) = &self.release {
                     c.fill(622, 86, 243, 133, 18);
                     c.fill(622, 86, 243, 1, 145);
@@ -551,60 +833,6 @@ impl App {
                         c.t(x, y, 13, 14, "+")
                     }
                 }
-                for (i, s) in self.data[..3].iter().enumerate() {
-                    let x = 24 + 292 * i as i32;
-                    c.fill(x, 248, 280, 136, 12);
-                    c.fill(x, 248, 280, 1, 100);
-                    c.text(x + 11, 257, 127, 15, SERVICES[i], 255, true, true, 0);
-                    c.text(
-                        x + 197,
-                        258,
-                        70,
-                        13,
-                        &format!(
-                            "{} / {}",
-                            s.iter().filter(|x| **x >= 0).count(),
-                            if busy
-                                && matches!(self.job.as_str(), "scan" | "check")
-                                && n < 100
-                                && self.status.contains("из 10")
-                            {
-                                10
-                            } else if busy && self.job == "scan" && n < 64 {
-                                3
-                            } else if busy && n < 100 {
-                                5
-                            } else {
-                                s.len().max(1)
-                            }
-                        ),
-                        218,
-                        true,
-                        false,
-                        2,
-                    );
-                    c.t(x + 10, 294, 134, 26, &unit(med(s)));
-                    c.text(
-                        x + 11,
-                        352,
-                        200,
-                        13,
-                        &format!(
-                            "{}   {}",
-                            if i == 2 {
-                                "Джиттер"
-                            } else {
-                                "Разброс"
-                            },
-                            unit(delta(s, i == 2))
-                        ),
-                        219,
-                        true,
-                        false,
-                        0,
-                    );
-                    self.bars(c, i, true);
-                }
                 c.fill(24, 396, 864, 48, 13);
                 c.text(42, 400, 180, 15, "TGWSPROXY", 255, true, true, 0);
                 c.text(42, 421, 310, 12, &self.tg_version, 232, true, false, 0);
@@ -622,39 +850,7 @@ impl App {
                     "tg",
                     2,
                 );
-                let info = c
-                    .hot
-                    .strip_prefix("bar")
-                    .and_then(|s| s.split_once(':'))
-                    .map(|(i, x)| {
-                        format!(
-                            "{}  /  {}",
-                            SERVICES[i.parse::<usize>().unwrap()],
-                            if x == "-1" {
-                                "Ошибка".to_owned()
-                            } else {
-                                format!("{x} мс")
-                            }
-                        )
-                    });
-                c.label(
-                    26,
-                    456,
-                    if self.timer.seconds().is_some() {
-                        700
-                    } else {
-                        778
-                    },
-                    15,
-                    if c.hot == "rating" {
-                        "Качество из 100 · выше лучше. Исходный балл — в замерах."
-                    } else {
-                        info.as_deref().unwrap_or(&self.status)
-                    },
-                );
-                self.timer.draw(c);
-                c.text(834, 456, 53, 15, &pct, 255, true, false, 2);
-                prog(c, 24, 490, 864, n);
+                self.main_status(c);
                 c.button(
                     24,
                     512,
@@ -708,127 +904,12 @@ impl App {
             Toast => {
                 let (w, h) = Toast.size();
                 c.target(0, 0, w, h, "open");
-                let progress = self.progress;
-                let show = self.fresh_measurement && progress > 0;
-                let name = self
-                    .status
-                    .strip_suffix(" · проверка сервисов")
-                    .or_else(|| {
-                        self.status
-                            .strip_prefix("Подбор ")
-                            .and_then(|s| s.split_once(" · ").map(|v| v.1))
-                    })
-                    .filter(|n| profile_id(n))
-                    .unwrap_or(&self.alt);
-                let msg = self
-                    .status
-                    .strip_prefix(name)
-                    .and_then(|s| s.strip_prefix(" · "))
-                    .unwrap_or(&self.status);
-                let expected = msg
-                    .rsplit_once(" из ")
-                    .and_then(|(_, n)| n.parse::<usize>().ok())
-                    .filter(|n| [2, 3, 5, 10].contains(n))
-                    .unwrap_or(self.data[0].len());
-                let desc = if progress == 0 && self.status.contains("сеть") {
-                    "Проверка начнётся после подключения".to_owned()
-                } else if progress == 100 && show {
-                    let result = match msg {
-                        "Все тесты пройдены" => "Все сервисы доступны",
-                        other => other,
-                    };
-                    if result == g {
-                        g.to_owned()
-                    } else {
-                        format!("{result} · {g}")
-                    }
-                } else if msg.starts_with("YouTube ") {
-                    "Завершаю замеры…".into()
-                } else if let Some(step) = msg.strip_prefix("Проверка · ") {
-                    format!("Проверка сервисов · {step}")
-                } else if let Some(count) = msg
-                    .strip_prefix("Подбор ")
-                    .and_then(|s| s.split_once(" · "))
-                {
-                    format!("Подбор профиля · {}", count.0)
-                } else {
-                    msg.to_owned()
-                };
                 c.icon(16, 6, 25);
                 c.t(48, 9, 175, 15, NAME);
-                let done = progress == 100 && show;
-                let pct = if done {
-                    format!("{} / 100", quality(&self.data))
-                } else if progress < 0 {
-                    "[ × ]".into()
-                } else if progress == 0 {
-                    "Ожидание".into()
-                } else {
-                    format!("{progress}%")
-                };
-                c.text(222, 9, 165, 15, &pct, 245, true, true, 2);
                 c.window_button(397, 2, 34, "dismiss");
                 c.fill(18, 39, 412, 1, 77);
-                c.text(18, 46, 279, 20, name, 255, true, true, 0);
                 self.art_at(c, 300, 42, 132);
-                for (i, v) in self.data[..3].iter().enumerate() {
-                    let y = 76 + i as i32 * 21;
-                    c.t(18, y, 94, 14, SERVICES[i]);
-
-                    let n = if show { unit(med(v)) } else { "—".into() };
-                    c.text(108, y, 64, 14, &n, 255, true, true, 2);
-                    let delta = if show && v.len() >= 2 {
-                        format!("{} {}", if i == 2 { "J" } else { "Δ" }, delta(v, i == 2))
-                    } else {
-                        "—".into()
-                    };
-                    c.text(180, y, 58, 14, &delta, 220, true, false, 2);
-                    let ratio = if show {
-                        format!(
-                            "{}/{}",
-                            v.iter().filter(|x| **x >= 0).count(),
-                            if done { v.len() } else { expected }
-                        )
-                    } else {
-                        "—".into()
-                    };
-                    c.text(242, y, 52, 14, &ratio, 225, true, false, 2);
-                }
-                c.text(
-                    18,
-                    151,
-                    410,
-                    13,
-                    &format!(
-                        "TGWS  ·  {}",
-                        if progress == 0 || self.tg_status.is_empty() || (busy && !self.proxy_fresh)
-                        {
-                            "Ожидание"
-                        } else {
-                            &self.tg_status
-                        }
-                    ),
-                    207,
-                    true,
-                    false,
-                    0,
-                );
-                c.text(
-                    18,
-                    176,
-                    412,
-                    if desc.chars().count() > 47 { 14 } else { 16 },
-                    &desc,
-                    255,
-                    false,
-                    true,
-                    0,
-                );
-                if progress > 0 {
-                    prog(c, 18, 206, 412, progress)
-                } else {
-                    c.fill(18, 206, 412, 3, 44)
-                }
+                self.toast_metrics(c);
             }
             Setup => {
                 self.logo(c, page);
@@ -931,8 +1012,7 @@ impl App {
                     14,
                     "windows запросит права администратора для установки и настройки задач.",
                 );
-                c.label(24, 467, 864, 14, &self.status);
-                prog(c, 24, 505, 864, n);
+                self.setup_status(c);
                 c.t(24, 553, 230, 13, "WINDOWS x64");
                 c.button(
                     578,
@@ -1358,12 +1438,15 @@ pub fn run(mode: &str) -> Result<()> {
         let mut painted = None;
         let mut painted_second = None;
         let mut painted_elapsed = None;
+        let mut painted_report = None;
+        let mut painted_samples = None;
         let mut growing = false;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
         let mut main_surface = Surface::default();
         let mut toast_surface = Surface::default();
         let mut last_toast = None;
+        let mut toast_opaque = false;
         let mut shown = false;
         let animation_start = Instant::now();
         let mut was_open = false;
@@ -1595,6 +1678,7 @@ pub fn run(mode: &str) -> Result<()> {
                     minimized_since = None;
                     let stamp = clock();
                     let elapsed = app.timer.seconds();
+                    let samples = (app.reveal, app.expected_samples());
                     let key = (
                         app.page,
                         app.revision,
@@ -1611,6 +1695,13 @@ pub fn run(mode: &str) -> Result<()> {
                         && page == app.page;
                     let c = app.page.canvas(h, &mut page, &mut main_canvas);
                     if partial {
+                        let report_changed = painted_report != Some(app.report_id);
+                        let samples_changed = painted_samples != Some(samples);
+                        if report_changed && matches!(page, Main | Compact | Setup) {
+                            app.refresh_report(c, page, samples_changed, |c, area| {
+                                c.show_art(surface, app.alpha(), area);
+                            });
+                        }
                         if app.look.motion {
                             if app.work.is_some() && matches!(page, Main | Compact | Setup) {
                                 let area = app.refresh_logo(c, page);
@@ -1622,7 +1713,7 @@ pub fn run(mode: &str) -> Result<()> {
                                 let area = app.refresh_art(c, page);
                                 c.show_art(surface, app.alpha(), area);
                             }
-                            if growing && page == Main {
+                            if growing && page == Main && !samples_changed {
                                 for i in 0..3 {
                                     app.bars(c, i, false);
                                     c.show_art(
@@ -1633,7 +1724,7 @@ pub fn run(mode: &str) -> Result<()> {
                                 }
                             }
                         }
-                        if page == Main && painted_elapsed != elapsed {
+                        if page == Main && !report_changed && painted_elapsed != elapsed {
                             c.fill(735, 454, 94, 25, 0);
                             app.timer.draw(c);
                             c.show_art(surface, app.alpha(), (735, 454, 94, 25));
@@ -1649,6 +1740,8 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                     growing = app.reveal.elapsed() < ms(500);
                     painted = Some(key);
+                    painted_report = Some(app.report_id);
+                    painted_samples = Some(samples);
                     painted_elapsed = elapsed;
                     painted_second = Some(stamp);
                 } else {
@@ -1687,24 +1780,15 @@ pub fn run(mode: &str) -> Result<()> {
                     255
                 };
                 let surface = toast_surface.target(pop, blur, fade);
-                let key = (
-                    app.status.clone(),
-                    app.progress,
-                    (
-                        app.fresh_measurement,
-                        app.proxy_fresh,
-                        app.work.is_some(),
-                        app.alpha(),
-                        app.look.art,
-                        app.look.motion,
-                    ),
-                    app.data.clone(),
-                    app.alt.clone(),
-                    app.tg_status.clone(),
-                    fade,
-                );
-                if fade == 255 && msg.message == WM_TIMER && last_toast.as_ref() == Some(&key) {
-                    if app.look.motion {
+                let key = (app.report_id, app.revision, app.progress, app.work.is_some(),
+                    app.fresh_measurement, app.proxy_fresh, app.alpha(), app.look.art, app.look.motion);
+                if fade == 255 && toast_opaque && msg.message == WM_TIMER && last_toast.is_some() {
+                    if last_toast != Some(key) {
+                        app.refresh_report(mini, Toast, false, |c, area| {
+                            c.show_art(surface, app.alpha(), area);
+                        });
+                    }
+                    if app.look.motion && matches!(app.look.art, 0 | 1) {
                         let region = app.refresh_art(mini, Toast);
                         mini.show_art(surface, app.alpha(), region);
                     }
@@ -1712,6 +1796,7 @@ pub fn run(mode: &str) -> Result<()> {
                     app.render(mini, Toast);
                     mini.show(surface, app.alpha(), fade);
                 }
+                toast_opaque = fade == 255;
                 last_toast = Some(key);
                 if IsWindowVisible(pop) == 0 {
                     ShowWindow(pop, SW_SHOWNOACTIVATE);
@@ -2591,5 +2676,57 @@ fn check_timer_stops_and_redraws() {
         let width = (912. * scale) as usize;
         let area = (454. * scale) as usize * width..(480. * scale) as usize * width;
         assert!(c.pixels()[area.clone()] == full.pixels()[area]);
+    }
+}
+
+#[test]
+fn progress_regions_match_full_frames() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        for page in [Main, Compact, Setup, Toast] {
+            let mut a = App::new(true);
+            a.look = Look::default();
+            a.look.motion = false;
+            a.timer = CheckTimer::Done(68);
+            let (w,h) = page.size();
+            let mut c = Canvas::scaled(w, h, scale);
+            let mut full = Canvas::scaled(w, h, scale);
+            a.render(&mut c, page);
+            for msg in [
+                "7\nпроверяю профиль\n",
+                "42\nподбор\nFAKE TLS AUTO ALT2|10|10,20,30,40,50,60,70,80,90,100|20,30,40|80,90,110\n25.12 01:23:45",
+                "88\nпроверка · 3 из 3\nALT|3|110,95,85|-1,130,125|60,63,61\n25.12 01:23:48",
+                "95\nповтор\nALT|3|110,95,85|-1,130,125|60,63,61\n25.12 01:23:48",
+                "99\nфинал\n",
+                "100\nготово\nALT|1|120|110|75\n25.12 01:23:50",
+                "-1\nотмена\n",
+            ] {
+                let key = a.revision;
+                let prev = a.reveal;
+                a.apply(msg);
+                assert_eq!(a.revision, key);
+                let samples = prev != a.reveal;
+                assert_eq!(samples, msg.contains('|') && !msg.starts_with("95"));
+                let mut areas = Vec::new();
+                a.refresh_report(&mut c,page,samples,|_, area| areas.push(area));
+                if page == Main && !samples {
+                    assert_eq!(areas, [(24, 452, 864, 43)]);
+                }
+                a.render(&mut full,page);
+                assert_eq!(c.hits.len(), full.hits.len());
+                for (r,id) in &full.hits {
+                    assert!(c.hits.iter().any(|(b,k)| k == id && b.left == r.left && b.top == r.top));
+                }
+                let width = (w as f64 * scale).round() as usize;
+                let actual = c.pixels();
+                let expected = full.pixels();
+                for (i,(v,e)) in actual.iter().zip(&expected).enumerate() {
+                    if v == e { continue; }
+                    let x = (i % width) as f64 / scale;
+                    let y = (i / width) as f64 / scale;
+                    if page == Main && (435.0..536.0).contains(&x) && (68.0..96.0).contains(&y) { continue; }
+                    panic!("width {w} {scale}x at {x},{y}: {v} != {e} for {msg}");
+                }
+            }
+        }
     }
 }
