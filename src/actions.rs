@@ -79,6 +79,7 @@ impl App {
         if self.work.is_some() {
             return;
         }
+        self.timer = CheckTimer::Idle;
         self.fresh_measurement = false;
         self.proxy_fresh = !proxy_enabled;
         if !proxy_enabled { self.tg_status="автозапуск выключен".into(); }
@@ -110,6 +111,9 @@ impl App {
             self.toast = true;
             self.until = Some(Instant::now() + ms(2000));
             return;
+        }
+        if matches!(job, "check" | "scan" | "quick") || profile_id(job) {
+            self.timer = CheckTimer::Running(Instant::now());
         }
         self.job = job.into();
 
@@ -231,6 +235,7 @@ impl App {
                 self.tg_version = v
             }
             if self.work.as_ref().unwrap().is_finished() {
+                self.timer.stop();
                 match self
                     .work
                     .take()

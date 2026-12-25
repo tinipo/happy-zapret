@@ -113,6 +113,7 @@ struct App {
     fresh_measurement: bool,
     proxy_fresh: bool,
     progress: i32,
+    timer: CheckTimer,
     status: String,
     data: Series,
     alt: String,
@@ -129,6 +130,37 @@ struct App {
     lookup: Option<JoinHandle<Result<String>>>,
     version: String,
 }
+
+enum CheckTimer {
+    Idle,
+    Running(Instant),
+    Done(u64),
+}
+impl CheckTimer {
+    fn seconds(&self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Running(start) => Some(start.elapsed().as_secs()),
+            Self::Done(s) => Some(*s),
+        }
+    }
+    fn stop(&mut self) {
+        if let Some(s) = self.seconds() {
+            *self = Self::Done(s);
+        }
+    }
+    fn draw(&self, c: &mut Canvas) {
+        if let Some(s) = self.seconds() {
+            let time = if s >= 3600 {
+                format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+            } else {
+                format!("{:02}:{:02}", s / 60, s % 60)
+            };
+            c.text(737, 456, 89, 15, &time, 218, true, false, 2);
+        }
+    }
+}
+
 fn saved_time(path: &Path) -> Option<String> {
     use windows_sys::Win32::System::Time::*;
     let ticks = fs::metadata(path).ok()?.last_write_time();
@@ -251,6 +283,7 @@ impl App {
             fresh_measurement: false,
             proxy_fresh: false,
             progress: 0,
+            timer: CheckTimer::Idle,
             status: if setup {
                 "Активный профиль продолжит работать."
             } else {
@@ -607,7 +640,11 @@ impl App {
                 c.label(
                     26,
                     456,
-                    778,
+                    if self.timer.seconds().is_some() {
+                        700
+                    } else {
+                        778
+                    },
                     15,
                     if c.hot == "rating" {
                         "Качество из 100 · выше лучше. Исходный балл — в замерах."
@@ -615,7 +652,8 @@ impl App {
                         info.as_deref().unwrap_or(&self.status)
                     },
                 );
-                c.text(819, 456, 68, 15, &pct, 255, true, false, 2);
+                self.timer.draw(c);
+                c.text(834, 456, 53, 15, &pct, 255, true, false, 2);
                 prog(c, 24, 490, 864, n);
                 c.button(
                     24,
@@ -1319,6 +1357,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut minimized_since = None;
         let mut painted = None;
         let mut painted_second = None;
+        let mut painted_elapsed = None;
         let mut growing = false;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
@@ -1555,6 +1594,7 @@ pub fn run(mode: &str) -> Result<()> {
                     app.can_blur = main_surface.available();
                     minimized_since = None;
                     let stamp = clock();
+                    let elapsed = app.timer.seconds();
                     let key = (
                         app.page,
                         app.revision,
@@ -1593,6 +1633,11 @@ pub fn run(mode: &str) -> Result<()> {
                                 }
                             }
                         }
+                        if page == Main && painted_elapsed != elapsed {
+                            c.fill(735, 454, 94, 25, 0);
+                            app.timer.draw(c);
+                            c.show_art(surface, app.alpha(), (735, 454, 94, 25));
+                        }
                         if page == Main && painted_second.as_ref() != Some(&stamp) {
                             c.fill(438, 70, 96, 24, 0);
                             c.t(440, 72, 92, 14, &stamp[6..]);
@@ -1604,6 +1649,7 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                     growing = app.reveal.elapsed() < ms(500);
                     painted = Some(key);
+                    painted_elapsed = elapsed;
                     painted_second = Some(stamp);
                 } else {
                     painted_second = None;
@@ -1744,6 +1790,7 @@ fn previews() {
     a.reveal = Instant::now() - ms(800);
     a.fresh_measurement = true;
     a.progress = 100;
+    a.timer = CheckTimer::Done(68);
     a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 16".into();
     a.tg_version = "v1.12.0 / актуально".into();
     for (page, name) in [
@@ -2518,5 +2565,31 @@ fn header_alignment_and_orbit() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn check_timer_stops_and_redraws() {
+    let mut timer = CheckTimer::Idle;
+    assert_eq!(timer.seconds(), None);
+    timer = CheckTimer::Running(Instant::now() - ms(68000));
+    timer.stop();
+    assert!(matches!(timer, CheckTimer::Done(68)));
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut a = App::new(true);
+        a.look = Look::default();
+        a.progress = 90;
+        a.status = "abc ".repeat(80);
+        a.timer = CheckTimer::Done(3601);
+        let mut c = Canvas::scaled(912, 608, scale);
+        let mut full = Canvas::scaled(912, 608, scale);
+        a.render(&mut c, Main);
+        a.timer = CheckTimer::Done(68);
+        c.fill(735, 454, 94, 25, 0);
+        a.timer.draw(&mut c);
+        a.render(&mut full, Main);
+        let width = (912. * scale) as usize;
+        let area = (454. * scale) as usize * width..(480. * scale) as usize * width;
+        assert!(c.pixels()[area.clone()] == full.pixels()[area]);
     }
 }
