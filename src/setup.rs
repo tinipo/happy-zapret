@@ -392,17 +392,7 @@ pub fn dispatch(job: &str) -> Result<()> {
     let mut scheduled = None;
     let child = if matches!(
         job,
-        "watch"
-            | "accept"
-            | "check"
-            | "scan"
-            | "connected"
-            | "current"
-            | "clear_pool"
-            | "quick"
-            | "pause"
-            | "resume"
-            | "restart"
+        "check" | "scan" | "clear_pool" | "quick" | "pause" | "resume" | "restart"
     ) || profile_id(job)
     {
         let name = task(if job == "check" { "check" } else { "scan" }, &sid()?);

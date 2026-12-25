@@ -16,12 +16,7 @@ use windows_sys::Win32::{
     System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
-mod isolate;
 mod pool;
-mod route;
-#[cfg(test)]
-mod scaling;
-mod search;
 use pool::Pool;
 mod bench;
 mod diagnostics;
@@ -148,9 +143,6 @@ fn caption(s: &str) -> String {
             result.extend(c.to_lowercase());
             rest = &rest[c.len_utf8()..];
         }
-    }
-    if result.contains("ctrl + alt + l") {
-        result = result.replace("ctrl + alt + l", "ctrl + alt + L");
     }
     result
 }
@@ -362,7 +354,7 @@ impl Profile {
     fn stop(&self) -> Result<()> {
         if let Some(id) = active(&self.root)? {
             ensure!(
-                id == self.owned || isolate::managed(id) || title(id).ends_with(&self.alt),
+                id == self.owned || title(id).ends_with(&self.alt),
                 "Профиль изменён извне"
             );
             terminate(id, &self.root.join(r"bin\winws2.exe"))?;
@@ -376,12 +368,11 @@ impl Profile {
             "Профиль недоступен или zapret уже работает"
         );
         self.alt = a.to_owned();
-        let launch = isolate::launcher(&self.root, a)?;
         let mut cmd = hidden(sys("cmd.exe"))
             .current_dir(&self.root)
             .env("NO_UPDATE_CHECK", "1")
             .args(["/d", "/c"])
-            .raw_arg(format!("\"\"{}.bat\"\"", launch.0))
+            .raw_arg(format!("\"\"{a}.bat\"\""))
             .spawn()?;
         let t = Instant::now();
         while cmd.try_wait()?.is_none() {
@@ -399,9 +390,6 @@ impl Profile {
         thread::sleep(ms(180));
         ensure!(active(&self.root)? == Some(pid), "Профиль перезапущен");
         self.owned = pid;
-        if launch.1.is_some() {
-            atomic(vault().join("isolated.pid"), isolate::identity(pid)?)?;
-        }
         Ok(())
     }
     fn complete(&self, s: &Series, msg: &str) -> Result<()> {
@@ -414,15 +402,6 @@ impl Profile {
             &row(&self.alt, s),
         );
         Ok(())
-    }
-    fn current_only(&mut self) -> Result<()> {
-        let pid = active(&self.root)?.context("zapret остановлен · возобновите в трее")?;
-        let id = isolate::identity(pid)?;
-        let s = measure(&self.alt, 5, 4, 90)?;
-        cancelled()?;
-        ensure!(active(&self.root)? == Some(pid) && isolate::identity(pid)? == id,
-            "профиль изменился во время проверки");
-        self.complete(&s, grade(&s))
     }
     fn check(&mut self) -> Result<()> {
         let a = self.alt.clone();
@@ -479,24 +458,14 @@ impl Profile {
         Ok(())
     }
     fn scan(&mut self, mode: &str) -> Result<()> {
-        if mode == "connected" {
-            return self.simultaneous(mode);
-        }
         ensure!(
             matches!(mode, "quick" | "scan")
                 || profiles(&self.root).iter().any(|a| short(a) == mode),
             "Профиль недоступен"
         );
-        if matches!(mode, "scan" | "quick")
-            && (search::Settings::load().width > 1
-                || active(&self.root)?.is_some_and(isolate::managed))
-        {
-            return self.simultaneous(mode);
-        }
         let old = self.alt.clone();
-        let original = active(&self.root)?;
         let result = self.try_scan(mode, &old);
-        if result.is_err() && (self.alt != old || active(&self.root)? != original) {
+        if result.is_err() {
             self.stop()?;
             self.start(&old)?;
             self.save()?
@@ -507,8 +476,11 @@ impl Profile {
         let mut list = profiles(&self.root);
         let mut pool = Pool::load(&list);
 
-        pool.select(&mut list, mode);
+        if mode == "scan" {
+            pool.filter(&mut list);
+        }
         if mode == "quick" {
+            list.retain(|a| !pool.contains(short(a)));
             list = shortlist(&list, old, &read(vault().join("comparison.txt")));
         }
         if let Some(a) = list.iter().find(|x| short(x) == mode) {
@@ -664,9 +636,6 @@ fn run() -> Result<()> {
         } else {
             String::new()
         };
-        if !matches!(mode.as_str(), "watch" | "accept") {
-            let _ = fs::remove_file(search::pending());
-        }
         if mode == "clear_pool" {
             Pool::default().save()?;
             report(100, "пул очищен", "");
@@ -678,8 +647,6 @@ fn run() -> Result<()> {
         return match arg {
             "check" => p.check(),
             "scan" => match mode.as_str() {
-                "current" => p.current_only(),
-                "watch" | "accept" => p.watch(mode == "accept"),
                 "pause" | "restart" | "resume" => p.control(&mode),
                 _ => p.scan(&mode),
             },

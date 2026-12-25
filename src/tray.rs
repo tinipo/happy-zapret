@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 #![windows_subsystem = "windows"]
-// No polling while monitoring is disabled.
+// No polling. Only a user-requested timed pause arms a one-shot timer.
 type H = isize;
 type Ptr = *const u16;
 #[repr(C)]
@@ -64,8 +64,6 @@ unsafe extern "system" {
     fn DispatchMessageW(m: *const u64) -> H;
     fn GetMessageW(m: *mut u64, h: H, min: u32, max: u32) -> i32;
     fn SetTimer(h: H, id: usize, ms: u32, callback: H) -> usize;
-    fn RegisterHotKey(h: H, id: i32, modifiers: u32, key: u32) -> i32;
-    fn UnregisterHotKey(h: H, id: i32) -> i32;
     fn KillTimer(h: H, id: usize) -> i32;
 }
 #[link(name = "shell32", kind = "raw-dylib")]
@@ -80,7 +78,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 static mut DATA: Icon = unsafe { core::mem::zeroed() };
 static mut EXE: [u16; 512] = [0; 512];
-static mut WATCH: usize = 0;
 static mut PAUSED: usize = 0;
 static mut RESTART: u32 = 0;
 fn wide<const N: usize>(s: &str) -> [u16; N] {
@@ -114,30 +111,7 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         }
         return 1;
     }
-    if msg == 0x8004 && w <= 2 {
-        if WATCH == w {
-            return 1;
-        }
-        if w == 1 && RegisterHotKey(h, 44, 0x4003, 0x4c) == 0 {
-            return 0;
-        }
-        if WATCH == 1 {
-            UnregisterHotKey(h, 44);
-        }
-        KillTimer(h, 43);
-        WATCH = w;
-        if w != 0 && SetTimer(h, 43, 60000, 0) == 0 {
-            if w == 1 {
-                UnregisterHotKey(h, 44);
-            }
-            WATCH = 0;
-            return 0;
-        }
-        return 1;
-    }
     let arg = match (msg, l) {
-        (0x113, _) if w == 43 && WATCH != 0 && PAUSED == 0 => "/monitor",
-        (0x312, _) if w == 44 && WATCH == 1 && PAUSED == 0 => "/accept",
         (0x8001, 0x203) => "/trayopen",
         (0x8001, 0x205) => "/menu",
         (0x113, _) if w == 42 && matches!(PAUSED, 5 | 15 | 30) => {

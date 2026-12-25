@@ -42,22 +42,16 @@ impl Pool {
     pub fn save(&self) -> Result<()> {
         atomic(vault().join("pool.json"), self.encode()?)
     }
-    pub fn select(&self, list: &mut Vec<String>, mode: &str) {
-        match mode {
-            "quick" => {
-                list.retain(|a| !self.contains(short(a)));
-                return;
-            }
-            "scan" | "connected" | "watch" => {}
-            _ => return, // A specific profile can still be selected manually.
-        }
-        // Select by ticket, but keep the installed profiles in their original order.
-        let mut tickets: Vec<_> = list.iter()
-            .filter_map(|a| self.hidden.get(short(a)).copied())
-            .collect();
-        tickets.sort_unstable();
-        tickets.truncate(2);
-        list.retain(|a| self.hidden.get(short(a)).is_none_or(|id| tickets.contains(id)));
+    pub fn filter(&self, list: &mut Vec<String>) {
+        let mut order: Vec<_> = self.hidden.iter().collect();
+        order.sort_by_key(|(_, id)| **id);
+        list.retain(|a| {
+            !self.hidden.contains_key(short(a))
+                || order
+                    .iter()
+                    .take(2)
+                    .any(|(name, _)| name.as_str() == short(a))
+        });
     }
     pub fn finish(&mut self, mut outcomes: Vec<(&String, bool)>, connected: bool) {
         self.last.clear();
@@ -125,19 +119,17 @@ fn rotation() {
     }
     let mut p = Pool::decode(&p.encode().unwrap());
     let mut list = names.to_vec();
-    p.select(&mut list, "scan");
+    p.filter(&mut list);
     assert_eq!(list, [names[0].clone(), names[1].clone(), names[4].clone()]);
-    p.select(&mut list, "quick");
-    assert_eq!(list, [names[4].clone()]);
     p.record("ALT9", true);
     p.record("ALT4", false);
     assert_eq!(p.hidden["ALT9"], 5);
     let mut list = names.to_vec();
-    p.select(&mut list, "scan");
+    p.filter(&mut list);
     assert_eq!(list, names[1..]);
     assert!(p.misses.is_empty());
     let mut list = names.to_vec();
-    Pool::default().select(&mut list, "scan");
+    Pool::default().filter(&mut list);
     assert_eq!(list, names);
     p.finish(
         vec![(&names[3], true), (&names[2], true), (&names[4], true)],
@@ -175,51 +167,4 @@ fn completed_scans_and_recovery() {
     assert!(!pool.contains("ALT3"));
     pool.finish(vec![(&id, false)], true);
     assert!(pool.badge("ALT3").is_none());
-}
-
-#[test]
-fn full_search_takes_two_oldest_even_across_batches() {
-    let names = ["ALT4", "ALT7", "EXP", "ALT2", "SIMPLE FAKE", "ALT9"]
-        .map(|s| format!("general ({s})"));
-    for mode in ["scan", "connected"] {
-        for width in [1, 2, 4] {
-            for size in 0..=names.len() {
-                let mut pool = Pool::default();
-                for a in names.iter().rev().take(size) {
-                    for _ in 0..3 {
-                        pool.record(a, true);
-                    }
-                }
-                let before = pool.encode().unwrap();
-                let mut selected = names.to_vec();
-                pool.select(&mut selected, mode);
-                let actual = selected.chunks(width).flatten().collect::<Vec<_>>();
-                let expected = names.iter().take(names.len() - size)
-                    .chain(names.iter().skip(names.len() - size.min(2))).collect::<Vec<_>>();
-                assert_eq!(actual, expected, "{mode} x{width}, hidden={size}");
-                assert_eq!(pool.encode().unwrap(), before);
-            }
-        }
-    }
-}
-
-#[test]
-fn wifi_and_standard_share_the_saved_queue() {
-    let mut pool = Pool::decode(r#"[9,{},{"ALT4":9,"ALT2":3,"ALT7":6,"EXP":1},{}]"#);
-    let list = ["ALT4", "ALT2", "ALT7", "EXP", "ALT5"].map(String::from);
-    let mut wifi = list.to_vec();
-    pool.select(&mut wifi, "connected");
-    assert_eq!(wifi, ["ALT2", "EXP", "ALT5"]);
-    pool.finish(wifi.iter().map(|name| (name, name == "ALT2")).collect(), true);
-    let pool = Pool::decode(&pool.encode().unwrap());
-    assert_eq!(pool.badge("EXP").as_deref(), Some("вышел #1"));
-    assert_eq!(pool.badge("ALT2").as_deref(), Some("повтор #3 → #10"));
-    let mut next = list.to_vec();
-    pool.select(&mut next, "scan");
-    assert_eq!(next, ["ALT4", "ALT7", "EXP", "ALT5"]);
-    pool.select(&mut next, "quick");
-    assert_eq!(next, ["EXP", "ALT5"]);
-    let mut manual = list.to_vec();
-    pool.select(&mut manual, "ALT2");
-    assert_eq!(manual, list);
 }

@@ -1,20 +1,5 @@
 use super::*;
 use reqwest::blocking::Client;
-struct Probe<'a>(&'a Client, Option<&'a route::Route>);
-impl Probe<'_> {
-    fn send(&self, url: &str, head: bool, timeout: u64) -> Result<reqwest::blocking::Response> {
-        if let Some(r) = self.1 {
-            return r.send(url, head, timeout);
-        }
-        Ok(if head {
-            self.0.head(url)
-        } else {
-            self.0.get(url)
-        }
-        .timeout(ms(timeout))
-        .send()?)
-    }
-}
 use std::io::Read;
 pub type Series = [Vec<i32>; 12];
 pub fn med(v: &[i32]) -> i32 {
@@ -127,14 +112,14 @@ fn client() -> Result<Client> {
 fn probe(url: &str, status: u16, marker: &str) -> i32 {
     (|| -> Result<i32> {
         let cl = client()?;
-        Ok(request(&Probe(&cl, None), url, status, marker, 5500))
+        Ok(request(&cl, url, status, marker, 5500))
     })()
     .unwrap_or(-1)
 }
-fn request(cl: &Probe, url: &str, status: u16, marker: &str, timeout: u64) -> i32 {
+fn request(cl: &Client, url: &str, status: u16, marker: &str, timeout: u64) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let mut r = cl.send(url, false, timeout)?;
+        let mut r = cl.get(url).timeout(ms(timeout)).send()?;
         ensure!(r.status() == status);
         if marker == "jpeg" {
             let mut b = [0; 2];
@@ -155,17 +140,16 @@ pub fn online() -> bool {
     ) >= 0
         || probe("https://www.google.com/generate_204", 204, "") >= 0
 }
-fn cloud(cl: &Probe) -> i32 {
+fn cloud(cl: &Client) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let r = cl.send(
-            &format!(
+        let r = cl
+            .get(format!(
                 "https://speed.cloudflare.com/__down?bytes=0&test={}",
                 stamp()
-            ),
-            false,
-            3000,
-        )?;
+            ))
+            .timeout(ms(3000))
+            .send()?;
         let n = t.elapsed().as_millis();
         ensure!(r.status() == 200 && r.headers().contains_key("cf-ray") && r.bytes()?.is_empty());
         Ok(n.max(1) as i32)
@@ -231,10 +215,15 @@ pub fn score(s: &Series) -> i32 {
     }
     base + penalty
 }
-fn extra(cl: &Probe, i: usize) -> i32 {
+fn extra(cl: &Client, i: usize) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let mut r = cl.send(EXTRA[i], !matches!(i, 0 | 1 | 7), 3000)?;
+        let q = if i == 0 || i == 1 || i == 7 {
+            cl.get(EXTRA[i])
+        } else {
+            cl.head(EXTRA[i])
+        };
+        let mut r = q.timeout(ms(3000)).send()?;
         let code = r.status().as_u16();
         match i {
             0 => {
@@ -287,21 +276,6 @@ pub fn measure_with_retry(
     step: i32,
     retry: u64,
 ) -> Result<Series> {
-    routed(name, n, base, step, retry, None)
-}
-pub fn routed(
-    name: &str,
-    n: usize,
-    base: i32,
-    step: i32,
-    retry: u64,
-    route: Option<&route::Route>,
-) -> Result<Series> {
-    let report = |p: i32, m: &str, r: &str| {
-        if base >= 0 {
-            super::report(p, m, r)
-        }
-    };
     let mut s = Series::default();
     let cold = Client::builder()
         .no_proxy()
@@ -311,14 +285,8 @@ pub fn routed(
         .timeout(ms(5500))
         .build()?;
     let cf = client()?;
-    let cold = Probe(&cold, route);
-    let cf = Probe(&cf, route);
     report(base, &format!("{} · проверка сервисов", short(name)), "");
-    let count = match n {
-        1 => 0,
-        5 => 2,
-        _ => EXTRA.len(),
-    };
+    let count = if n == 5 { 2 } else { EXTRA.len() };
     // Keep each host's samples sequential. Independent hosts no longer wait for the slowest one.
     thread::scope(|scope| -> Result<()> {
         let mut extras = vec![];
@@ -451,9 +419,6 @@ pub fn routed(
         ),
         &row(name, &s),
     );
-    if let Some(r) = route {
-        r.valid()?;
-    }
     Ok(s)
 }
 #[test]

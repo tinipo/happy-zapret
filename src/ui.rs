@@ -89,9 +89,6 @@ struct App {
     profile: Profile,
     art: Option<Art>,
     art_time: f64,
-    search: search::Settings,
-    notice: Option<[String; 3]>,
-    accept_queued: bool,
     auto_update: bool,
     auto_pending: bool,
     glass: usize,
@@ -116,7 +113,6 @@ struct App {
     fresh_measurement: bool,
     proxy_fresh: bool,
     progress: i32,
-    timer: CheckTimer,
     status: String,
     data: Series,
     alt: String,
@@ -133,37 +129,6 @@ struct App {
     lookup: Option<JoinHandle<Result<String>>>,
     version: String,
 }
-
-enum CheckTimer {
-    Idle,
-    Running(Instant),
-    Done(u64),
-}
-impl CheckTimer {
-    fn seconds(&self) -> Option<u64> {
-        match self {
-            Self::Idle => None,
-            Self::Running(start) => Some(start.elapsed().as_secs()),
-            Self::Done(s) => Some(*s),
-        }
-    }
-    fn stop(&mut self) {
-        if let Some(s) = self.seconds() {
-            *self = Self::Done(s);
-        }
-    }
-    fn draw(&self, c: &mut Canvas) {
-        if let Some(s) = self.seconds() {
-            let time = if s >= 3600 {
-                format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-            } else {
-                format!("{:02}:{:02}", s / 60, s % 60)
-            };
-            c.text(737, 456, 89, 15, &time, 218, true, false, 2);
-        }
-    }
-}
-
 fn saved_time(path: &Path) -> Option<String> {
     use windows_sys::Win32::System::Time::*;
     let ticks = fs::metadata(path).ok()?.last_write_time();
@@ -248,9 +213,6 @@ impl App {
             _ => None,
         };
         let mut a = Self {
-            search: search::Settings::load(),
-            notice: None,
-            accept_queued: false,
             auto_update: read(home().join("auto-update.txt")).trim() == "1",
             auto_pending: false,
             art_time: 0.,
@@ -289,7 +251,6 @@ impl App {
             fresh_measurement: false,
             proxy_fresh: false,
             progress: 0,
-            timer: CheckTimer::Idle,
             status: if setup {
                 "Активный профиль продолжит работать."
             } else {
@@ -453,7 +414,7 @@ impl App {
         let region = match page {
             Main | Setup => (644, 66, 208, 174),
             Compact => (302, 57, 100, 83),
-            Settings => (571, 71, 208, 174),
+            Settings => (589, 71, 208, 174),
             Toast => (299, 41, 134, 112),
             _ => unreachable!(),
         };
@@ -571,12 +532,12 @@ impl App {
                             "{} / {}",
                             s.iter().filter(|x| **x >= 0).count(),
                             if busy
-                                && matches!(self.job.as_str(), "scan" | "connected" | "startup")
+                                && matches!(self.job.as_str(), "scan" | "check")
                                 && n < 100
                                 && self.status.contains("из 10")
                             {
                                 10
-                            } else if busy && matches!(self.job.as_str(), "scan" | "connected") && n < 64 {
+                            } else if busy && self.job == "scan" && n < 64 {
                                 3
                             } else if busy && n < 100 {
                                 5
@@ -646,11 +607,7 @@ impl App {
                 c.label(
                     26,
                     456,
-                    if self.timer.seconds().is_some() {
-                        700
-                    } else {
-                        778
-                    },
+                    778,
                     15,
                     if c.hot == "rating" {
                         "Качество из 100 · выше лучше. Исходный балл — в замерах."
@@ -658,32 +615,22 @@ impl App {
                         info.as_deref().unwrap_or(&self.status)
                     },
                 );
-                self.timer.draw(c);
-                c.text(834, 456, 53, 15, &pct, 255, true, false, 2);
+                c.text(819, 456, 68, 15, &pct, 255, true, false, 2);
                 prog(c, 24, 490, 864, n);
                 c.button(
                     24,
                     512,
-                    280,
+                    278,
                     42,
                     "Проверить сейчас",
                     if busy { "" } else { "check" },
                     1,
                 );
                 if busy {
-                    c.button(316, 512, 280, 42, "Отменить", "cancel", 0)
+                    c.button(314, 512, 284, 42, "Отменить", "cancel", 0)
                 } else {
-                    c.button(316, 512, 176, 42, "Подобрать профиль", "scan", 0);
-                    c.button(504, 512, 40, 42, "", "connected", 0);
-                    // Wi-Fi arcs in logical pixels, independent of the installed font.
-                    for radius in [10_i32, 16] {
-                        for dx in -(radius * 3 / 4)..=radius * 3 / 4 {
-                            let dy = ((radius * radius - dx * dx) as f64).sqrt().round() as i32;
-                            c.fill(524 + dx, 540 - dy, 1, 2, 245);
-                        }
-                    }
-                    c.fill(522, 538, 4, 4, 245);
-                    c.button(556, 512, 40, 42, "", "history", 0);
+                    c.button(314, 512, 228, 42, "Подобрать профиль", "scan", 0);
+                    c.button(554, 512, 44, 42, "", "history", 0);
                     for i in -12i32..=12 {
                         let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
                         for y in [533 - h, 533 + h] {
@@ -695,9 +642,9 @@ impl App {
                     }
                 }
                 c.button(
-                    608,
+                    610,
                     512,
-                    280,
+                    278,
                     42,
                     "Обновления",
                     if busy { "" } else { "updates" },
@@ -723,18 +670,6 @@ impl App {
             Toast => {
                 let (w, h) = Toast.size();
                 c.target(0, 0, w, h, "open");
-                if let Some([title, line, hint]) = &self.notice {
-                    c.icon(16, 6, 25);
-                    c.t(48, 9, 325, 15, "happy zapret  /  мониторинг");
-                    c.window_button(397, 2, 34, "dismiss");
-                    c.fill(18, 39, 412, 1, 77);
-                    self.art_at(c, 300, 42, 132);
-                    c.text(18, 62, 275, 18, title, 255, false, true, 0);
-                    c.text(18, 101, 275, 16, line, 233, true, false, 0);
-                    c.fill(18, 165, 412, 1, 77);
-                    c.text(18, 177, 412, 15, hint, 255, false, true, 0);
-                    return;
-                }
                 let progress = self.progress;
                 let show = self.fresh_measurement && progress > 0;
                 let name = self
@@ -1001,7 +936,7 @@ impl App {
                 c.button(
                     24,
                     346,
-                    645,
+                    612,
                     48,
                     if self.hash.is_empty() {
                         "Вставить SHA-256 из буфера"
@@ -1011,7 +946,7 @@ impl App {
                     "paste",
                     0,
                 );
-                c.button(681, 346, 207, 48, "Выбрать файл…", "local", 0);
+                c.button(648, 346, 240, 48, "Выбрать файл…", "local", 0);
                 c.label(
                     24,
                     413,
@@ -1031,7 +966,7 @@ impl App {
                         self.version, self.tg_version
                     ),
                 );
-                c.button(462, 502, 426, 48, "Проверить компоненты", "latest", 0)
+                c.button(462, 505, 426, 42, "Проверить компоненты", "latest", 0)
             }
             Folders => {
                 c.t(26, 17, 460, 17, "ZAPRET   /   ВЫБОР ПАПКИ");
@@ -1348,8 +1283,6 @@ pub fn run(mode: &str) -> Result<()> {
                             h,
                             SIGNAL,
                             match mode {
-                                "/monitor" => 8,
-                                "/accept" => 9,
                                 "/menu" => 6,
                                 "/resume" => 7,
                                 "/traycheck" => 2,
@@ -1379,34 +1312,13 @@ pub fn run(mode: &str) -> Result<()> {
         ensure!(!h.is_null() && !pop.is_null(), "Не удалось создать окно");
         if !setup && tray().is_null() {
             hidden(vault().join("happy-tray.exe")).spawn()?;
-            for _ in 0..50 {
-                if !tray().is_null() {
-                    break;
-                }
-                thread::sleep(ms(20));
-            }
         }
         let mut app = App::new(setup);
-        if !setup && !configure_watch(app.search) && app.search.enabled {
-            app.search.enabled = false;
-            app.search.save()?;
-            app.inform(
-                "мониторинг отключён",
-                "не удалось занять клавиши",
-                "освободите ctrl + alt + L или выберите автозамену",
-                6000,
-            );
-        }
-        app.visible = setup
-            || !matches!(
-                mode,
-                "/monitor" | "/accept" | "/startup" | "/traycheck" | "/menu" | "/resume"
-            );
+        app.visible = setup || !matches!(mode, "/startup" | "/traycheck" | "/menu" | "/resume");
         let mut page = app.page;
         let mut minimized_since = None;
         let mut painted = None;
         let mut painted_second = None;
-        let mut painted_elapsed = None;
         let mut growing = false;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
@@ -1423,9 +1335,7 @@ pub fn run(mode: &str) -> Result<()> {
             app.progress = 0;
         }
         if !setup && start.is_none() {
-            if matches!(mode, "/monitor" | "/accept") {
-                app.background(mode == "/accept");
-            } else if mode == "/menu" || mode == "/resume" {
+            if mode == "/menu" || mode == "/resume" {
                 PostMessageW(h, SIGNAL, if mode == "/menu" { 6 } else { 7 }, 0);
             } else if mode == "/updated" {
                 app.status = format!("happy zapret обновлён до v{VERSION}");
@@ -1457,17 +1367,13 @@ pub fn run(mode: &str) -> Result<()> {
                         } else {
                             start = None;
                             if pause_state() == 0 {
-                                app.launch_with_proxy("startup", app.tg_start)
+                                app.launch_with_proxy("check", app.tg_start)
                             } else {
                                 app.toast = false;
                             }
                         }
                     }
                     app.poll();
-                    if app.accept_queued && app.work.is_none() {
-                        app.accept_queued = false;
-                        app.background(true);
-                    }
                     if resume_requested && app.work.is_none() {
                         resume_requested = false;
                         app.launch("resume");
@@ -1573,11 +1479,7 @@ pub fn run(mode: &str) -> Result<()> {
                     id = "paste".into()
                 }
                 SIGNAL => {
-                    if matches!(msg.wParam, 8 | 9) {
-                        if start.is_none() {
-                            app.background(msg.wParam == 9);
-                        }
-                    } else if msg.wParam == 6 {
+                    if msg.wParam == 6 {
                         id = app.menu(h)?;
                     } else if msg.wParam == 7 && app.work.is_some() {
                         resume_requested = true;
@@ -1608,7 +1510,7 @@ pub fn run(mode: &str) -> Result<()> {
             if !id.is_empty() {
                 if matches!(
                     id.as_str(),
-                    "check" | "scan" | "connected" | "quick" | "restart" | "resume" | "proxyrestart"
+                    "check" | "scan" | "quick" | "restart" | "resume" | "proxyrestart"
                 ) || id.starts_with("pause")
                     || profile_id(&id)
                 {
@@ -1653,7 +1555,6 @@ pub fn run(mode: &str) -> Result<()> {
                     app.can_blur = main_surface.available();
                     minimized_since = None;
                     let stamp = clock();
-                    let elapsed = app.timer.seconds();
                     let key = (
                         app.page,
                         app.revision,
@@ -1692,11 +1593,6 @@ pub fn run(mode: &str) -> Result<()> {
                                 }
                             }
                         }
-                        if page == Main && painted_elapsed != elapsed {
-                            c.fill(735, 454, 94, 25, 0);
-                            app.timer.draw(c);
-                            c.show_art(surface, app.alpha(), (735, 454, 94, 25));
-                        }
                         if page == Main && painted_second.as_ref() != Some(&stamp) {
                             c.fill(438, 70, 96, 24, 0);
                             c.t(440, 72, 92, 14, &stamp[6..]);
@@ -1708,7 +1604,6 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                     growing = app.reveal.elapsed() < ms(500);
                     painted = Some(key);
-                    painted_elapsed = elapsed;
                     painted_second = Some(stamp);
                 } else {
                     painted_second = None;
@@ -1747,7 +1642,7 @@ pub fn run(mode: &str) -> Result<()> {
                 };
                 let surface = toast_surface.target(pop, blur, fade);
                 let key = (
-                    (app.status.clone(), app.notice.clone()),
+                    app.status.clone(),
                     app.progress,
                     (
                         app.fresh_measurement,
@@ -1849,7 +1744,6 @@ fn previews() {
     a.reveal = Instant::now() - ms(800);
     a.fresh_measurement = true;
     a.progress = 100;
-    a.timer = CheckTimer::Done(68);
     a.tg_status = "Порт 1443 открыт  ·  внешних TCP: 16".into();
     a.tg_version = "v1.12.0 / актуально".into();
     for (page, name) in [
@@ -1913,7 +1807,7 @@ fn previews() {
             a.look.art = 1;
         }
         if page == Main {
-            a.release = Some("v2.6.0".into());
+            a.release = Some("v2.4".into());
             a.render(&mut c, page);
             c.snap("notice");
             assert_eq!(c.hits.iter().filter(|x| x.1 == "self").count(), 1);
@@ -2001,10 +1895,7 @@ fn eye_history() {
     let mut c = Canvas::new(912, 608);
     a.setup = false;
     a.render(&mut c, Main);
-    for (x, id) in [(24, "check"), (316, "scan"), (504, "connected"), (556, "history"), (608, "updates")] {
-        assert!(c.hits.iter().any(|(r, name)| name == id && r.left == x && r.top == 512));
-    }
-    c.snap("connected");
+    assert!(c.hits.iter().any(|(_, id)| id == "history"));
     a.act(null_mut(), "history").unwrap();
     assert!(a.page == Table && a.work.is_none() && !a.toast);
     let names = [
@@ -2626,69 +2517,6 @@ fn header_alignment_and_orbit() {
                     );
                 }
             }
-        }
-    }
-}
-
-#[test]
-fn check_timer_stops_and_redraws() {
-    let mut timer = CheckTimer::Idle;
-    assert_eq!(timer.seconds(), None);
-    timer = CheckTimer::Running(Instant::now() - ms(68000));
-    timer.stop();
-    assert!(matches!(timer, CheckTimer::Done(68)));
-    for scale in [1., 1.25, 1.5, 2.] {
-        let mut a = App::new(true);
-        a.look = Look::default();
-        a.progress = 90;
-        a.status = "abc ".repeat(80);
-        a.timer = CheckTimer::Done(3601);
-        let mut c = Canvas::scaled(912, 608, scale);
-        let mut full = Canvas::scaled(912, 608, scale);
-        a.render(&mut c, Main);
-        a.timer = CheckTimer::Done(68);
-        c.fill(735, 454, 94, 25, 0);
-        a.timer.draw(&mut c);
-        a.render(&mut full, Main);
-        let width = (912. * scale) as usize;
-        let area = (454. * scale) as usize * width..(480. * scale) as usize * width;
-        assert!(c.pixels()[area.clone()] == full.pixels()[area]);
-    }
-}
-
-include!("watch_ui.rs");
-
-#[test]
-fn search_button_widths() {
-    let mut a = App::new(true);
-    a.look = Look::default();
-    a.search.width = 1;
-    let (w, h) = Settings.size();
-    for scale in [1., 1.25, 1.5, 2.] {
-        let mut c = Canvas::scaled(w, h, scale);
-        for n in [1, 2, 4] {
-            assert_eq!(a.search.width, n);
-            a.render(&mut c, Settings);
-            assert_eq!(c.hits.iter().filter(|(_, name)| name == "width").count(), 1);
-            for (id, x, y, w) in [
-                ("art0", 24, 360, 207), ("motion", 24, 408, 426),
-                ("auto_update", 24, 456, 426), ("tg_start", 462, 456, 426),
-                ("width", 24, 504, 207), ("watch-toggle", 243, 504, 207),
-                ("swap-mode", 462, 504, 426), ("defaults", 24, 552, 207),
-                ("close", 681, 552, 207), ("sample", 462, 263, 426),
-            ] {
-                let px = |v: i32| (v as f64 * scale).round() as i32;
-                assert!(c.hits.iter().any(|(r, key)| key == id &&
-                    (r.left, r.top, r.right, r.bottom) == (px(x), px(y), px(x+w), px(y+36))
-                ), "{id} at {scale}");
-            }
-            if scale == 1.25 && n == 2 {
-                c.snap("settings125");
-            }
-            if scale == 1. && n == 4 {
-                c.snap("settings4");
-            }
-            a.search.cycle();
         }
     }
 }

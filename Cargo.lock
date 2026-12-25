@@ -301,19 +301,13 @@ dependencies = [
 
 [[package]]
 name = "happy-zapret-setup"
-version = "2.5.0"
+version = "2.4.0"
 dependencies = [
  "anyhow",
- "http-body-util",
- "hyper",
- "hyper-util",
- "native-tls",
  "png",
  "reqwest",
  "serde_json",
  "sha2",
- "tokio",
- "tokio-native-tls",
  "windows",
  "windows-collections",
  "windows-core",
