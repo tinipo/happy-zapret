@@ -126,23 +126,23 @@ impl App {
     }
     fn settings_art(&self,c:&mut Canvas){
         if self.look.art == 0 {
-            self.art_at(c, 591, 73, 204)
+            self.art_at(c, 573, 73, 204)
         } else {
-            self.art_at(c, 597, 76, 192)
+            self.art_at(c, 579, 76, 192)
         }
     }
     fn appearance(&self, c: &mut Canvas) {
         c.icon(25, 9, 34);
-        c.t(69, 17, 300, 17, "ОФОРМЛЕНИЕ");
+        c.t(69, 17, 300, 17, "настройки");
         c.fill(24, 55, 864, 1, 80);
         c.text(25, 68, 412, 24, "Внешний вид", 255, false, true, 0);
         c.label(26,112,462,14,if self.glass==0 && !self.can_blur {"размытие недоступно · используется стекло"}else if self.glass==0 && self.look.opacity==100{"увеличьте прозрачность, чтобы увидеть фон"}else{"общие настройки окна и уведомления"});
         for (i, s) in ["Блюр", "Стекло", "Тёмный"].iter().enumerate() {
             c.button(
-                24 + 153 * i as i32,
+                24 + 146 * i as i32,
                 151,
-                141,
-                40,
+                134,
+                36,
                 s,
                 &format!("bg{i}"),
                 if self.glass == i { 1 } else { 0 },
@@ -155,8 +155,8 @@ impl App {
             c.label(25,y+7,131,15,label);
             c.button(321,y,36,36,"−",if enabled && value>0{minus}else{""},0);
             let text=if enabled{format!("{value}%")}else{"—".into()};
-            c.text(358,y+7,75,15,&text,255,true,true,1);
-            c.button(434,y,36,36,"+",if enabled && value<limit{plus}else{""},0);
+            c.text(357,y+7,57,15,&text,255,true,true,1);
+            c.button(414,y,36,36,"+",if enabled && value<limit{plus}else{""},0);
             c.fill(163,y+17,143,3,56);
             if enabled{
                 let end=(142*value/limit) as i32;
@@ -166,80 +166,35 @@ impl App {
             }
         }
         self.settings_art(c);
-        for x in [556, 816] {
+        for x in [538, 798] {
             for y in [59, 234] {
                 c.t(x, y, 15, 14, "+")
             }
         }
-        c.button(498, 263, 390, 36, "Пример уведомления", "sample", 0);
-        c.fill(24, 321, 864, 1, 75);
-        c.t(26, 339, 270, 14, "АНИМАЦИЯ");
+        c.button(462, 263, 426, 36, "Пример уведомления", "sample", 0);
+        c.fill(24, 315, 864, 1, 75);
+        c.t(25, 328, 270, 14, "анимация");
+        // Four equal columns. Spanning buttons include the inner gutter.
+        let mut cell = |col: i32, row: i32, span: i32, label: &str, id: &str, style| {
+            c.button(24 + 219 * col, 360 + 48 * row, 219 * span - 12, 36, label, id, style);
+        };
         for (i, (text, id)) in [
-            ("Pursuer", "art0"),
-            ("Звёзды", "art1"),
-            ("Маска", "art2"),
-            ("Скрыть", "art3"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            c.button(
-                24 + 219 * i as i32,
-                372,
-                207,
-                36,
-                text,
-                id,
-                if self.look.art == i { 1 } else { 0 },
-            )
+            ("pursuer", "art0"), ("звёзды", "art1"), ("маска", "art2"), ("скрыть", "art3"),
+        ].into_iter().enumerate() {
+            cell(i as i32, 0, 1, text, id, if self.look.art == i { 1 } else { 0 });
         }
-        c.button(
-            24,
-            420,
-            426,
-            40,
-            if self.auto_update {
-                "[×]  Автообновление при открытии окна"
-            } else {
-                "[ ]  Автообновление при открытии окна"
-            },
-            "auto_update",
-            0,
-        );
-        c.button(
-            462, 420, 426, 40,
-            if self.tg_start { "[×]  tgwsproxy при входе в windows" }
-            else { "[ ]  tgwsproxy при входе в windows" },
-            "tg_start", 0,
-        );
-        c.button(
-            24,
-            472,
-            426,
-            40,
-            if self.look.motion {
-                "[×]  Плавные эффекты"
-            } else {
-                "[ ]  Плавные эффекты"
-            },
-            "motion",
-            0,
-        );
-        c.button(
-            462,
-            472,
-            426,
-            40,
-            if self.look.compact {
-                "[×]  Компактное окно"
-            } else {
-                "[ ]  Компактное окно"
-            },
-            "compact",
-            0,
-        );
-        c.button(24, 550, 207, 38, "Сбросить вид", "defaults", 2);
-        c.button(681, 550, 207, 38, "Готово", "close", 1);
+        let toggle = |on: bool, label: &str| format!("[{}]  {label}", if on { "×" } else { " " });
+        cell(0, 1, 2, &toggle(self.look.motion, "плавные эффекты"), "motion", 0);
+        cell(2, 1, 2, &toggle(self.look.compact, "компактное окно"), "compact", 0);
+        cell(0, 2, 2, &toggle(self.auto_update, "автообновление при открытии окна"), "auto_update", 0);
+        cell(2, 2, 2, &toggle(self.tg_start, "tgwsproxy при входе в windows"), "tg_start", 0);
+        let suffix = if self.search.width == 1 { "профиль" } else { "профиля" };
+        cell(0, 3, 1, &format!("поиск · {} {suffix}", self.search.width), "width", 0);
+        cell(1, 3, 1, &toggle(self.search.enabled, "мониторинг · 1 мин"), "watch-toggle", 0);
+        let swap = if self.search.auto { "замена · автоматически" } else { "замена · ctrl + alt + L" };
+        cell(2, 3, 2, swap, "swap-mode", 0);
+        cell(0, 4, 1, "сбросить вид", "defaults", 2);
+        cell(3, 4, 1, "готово", "close", 1);
     }
     fn compact_view(&self, c: &mut Canvas) {
         self.logo(c,Compact);
@@ -303,6 +258,7 @@ impl App {
                 return Ok(());
             }
             "sample" => {
+                self.notice=None;
                 self.toast = true;
                 self.until = Some(Instant::now() + ms(2500));
                 return Ok(());
