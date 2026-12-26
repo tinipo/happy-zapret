@@ -196,22 +196,12 @@ fn prepare(arg: &str, old: &Profile) -> Result<Profile> {
         root,
         alt,
         owned: 0,
+        guard: None,
     })
 }
 pub fn import(p: &mut Profile, arg: &str) -> Result<()> {
-    let mut q = prepare(arg, p)?;
-    let running = active(&p.root)?.is_some();
-    p.stop()?;
-    let a = q.alt.clone();
-    let r = q.start(&a).and_then(|_| q.save());
-    if r.is_err() {
-        q.stop()?;
-        if running {
-            p.start(&p.alt.clone())?
-        }
-    }
-    r?;
-    q.check()
+    let q = prepare(arg, p)?;
+    p.activate_staged(q)
 }
 pub fn startup() -> P {
     known(&FOLDERID_Startup).join("happy zapret.lnk")
@@ -386,6 +376,7 @@ fn running_task(name: &str) -> Result<IRegisteredTask> {
     }
 }
 pub fn dispatch(job: &str) -> Result<()> {
+    cancelled()?;
     let p = vault().join("result.txt");
     let before = fs::metadata(&p).and_then(|x| x.modified()).ok();
     atomic(home().join("mode.txt"), job)?;
@@ -437,8 +428,10 @@ pub fn dispatch(job: &str) -> Result<()> {
                 let n = l.next().unwrap_or("").parse::<i32>().unwrap_or(1);
                 let msg = l.next().unwrap_or("");
                 let r = l.next().unwrap_or("");
-                report(n, msg, r);
-                if n >= 100 || n < 0 {
+                // Wait for the worker to finish cleanup. Do not mask cancellation
+                // with late progress from a probe that was already running.
+                if !(0..98).contains(&n) || cancelled().is_ok() { report(n, msg, r); }
+                if !(0..100).contains(&n) {
                     if n == 100 && !r.is_empty() {
                         atomic(home().join("rust-result.txt"), s)?
                     }

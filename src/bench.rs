@@ -1,7 +1,7 @@
 use super::*;
-use reqwest::blocking::Client;
+use reqwest::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
-struct Probe<'a>(&'a Client, Option<&'a route::Route>);
+struct Probe<'a>(&'a Client, Option<&'a route::Route>, &'a cancel::Token);
 impl Probe<'_> {
     fn send(
         &self,
@@ -10,18 +10,40 @@ impl Probe<'_> {
         timeout: u64,
         prefix: Option<usize>,
     ) -> Result<reqwest::blocking::Response> {
+        self.2.check()?;
         if let Some(r) = self.1 {
-            return r.send(url, head, timeout, prefix);
+            return r.send(url, head, timeout, prefix, self.2);
         }
-        Ok(if head {
+        let request = if head {
             self.0.head(url)
         } else {
             self.0.get(url)
-        }
-        .timeout(ms(timeout))
-        .send()?)
+        };
+        self.2.run(async {
+            let mut r = request.timeout(ms(timeout)).send().await?;
+            let mut body = Vec::new();
+            while let Some(part) = r.chunk().await? {
+                if let Some(limit) = prefix {
+                    body.extend_from_slice(&part[..part.len().min(limit - body.len())]);
+                    if body.len() == limit {
+                        break;
+                    }
+                } else {
+                    ensure!(
+                        body.len() + part.len() <= 1024 * 1024,
+                        "слишком большой ответ"
+                    );
+                    body.extend_from_slice(&part);
+                }
+            }
+            // The common validator reads only buffered bytes, never a live socket.
+            let mut response = hyper::Response::builder().status(r.status()).body(body)?;
+            *response.headers_mut() = std::mem::take(r.headers_mut());
+            Ok(response.into())
+        })
     }
 }
+
 use std::io::Read;
 pub type Series = [Vec<i32>; 12];
 pub fn med(v: &[i32]) -> i32 {
@@ -112,16 +134,29 @@ pub fn row(alt: &str, s: &Series) -> String {
     )
 }
 pub fn parse(line: &str) -> Series {
-    let mut it = line.split('|').skip(2);
-    std::array::from_fn(|_| {
-        it.next()
-            .unwrap_or("")
-            .split(',')
-            .take(10)
-            .filter_map(|x| x.parse().ok())
-            .filter(|x| (-1..=60000).contains(x))
-            .collect()
-    })
+    let mut it = line.split('|').skip(1);
+    let Some(n @ 1..=20) = it.next().and_then(|v| v.parse::<usize>().ok()) else {
+        return Series::default();
+    };
+    let mut out = Series::default();
+    for (i, dst) in out.iter_mut().enumerate() {
+        let text = it.next().unwrap_or_default();
+        if !text.is_empty() {
+            for field in text.split(',') {
+                let Ok(value @ -1..=60000) = field.parse::<i32>() else {
+                    return Series::default();
+                };
+                if dst.len() == n {
+                    return Series::default();
+                }
+                dst.push(value);
+            }
+        }
+        if i < 3 && dst.len() != n {
+            return Series::default();
+        }
+    }
+    out
 }
 fn client() -> Result<Client> {
     Ok(Client::builder()
@@ -134,7 +169,13 @@ fn client() -> Result<Client> {
 fn probe(url: &str, status: u16, marker: &str) -> i32 {
     (|| -> Result<i32> {
         let cl = client()?;
-        Ok(request(&Probe(&cl, None), url, status, marker, 5500))
+        Ok(request(
+            &Probe(&cl, None, &cancel::USER),
+            url,
+            status,
+            marker,
+            5500,
+        ))
     })()
     .unwrap_or(-1)
 }
@@ -233,10 +274,11 @@ pub fn score(s: &Series) -> i32 {
             penalty += if i <= 4 { 1200 } else { 250 }
         }
     }
-    // Tail latency only affects the ten-sample final, not short exploratory samples.
-    if s[0].len() >= 10 {
-        penalty += s[..3].iter().map(|v| (p95(v) - med(v)).max(0)).sum::<i32>() / 4;
-    }
+    // Identical samples are graded identically at every stage. Cloudflare
+    // jitter already accounts for spikes, so only charge its excess tail once.
+    let tail = |i: usize| (p95(&s[i]) - med(&s[i])).max(0);
+    penalty += (tail(0) + tail(1) + (tail(2) - 12 * delta(&s[2], true).max(0)).max(0)) / 4;
+
     base + penalty
 }
 fn extra(cl: &Probe, i: usize) -> i32 {
@@ -297,7 +339,7 @@ fn sample_lane(
     n: usize,
     lane: usize,
     retry: u64,
-    early: &AtomicBool,
+    (early, token): (&AtomicBool, &cancel::Token),
     tx: std::sync::mpsc::Sender<(usize, i32)>,
     online: impl Fn() -> bool,
     mut probe: impl FnMut(u64) -> i32,
@@ -305,11 +347,14 @@ fn sample_lane(
     let mandatory_scan = n == 3 && lane < 3;
     let mut first_failed = false;
     for j in 0..n {
-        if cancelled().is_err() || (j == 2 && early.load(Ordering::Relaxed)) {
+        if token.check().is_err() || (j == 2 && early.load(Ordering::Relaxed)) {
             break;
         }
         let retrying = mandatory_scan && j == 1 && first_failed;
         let value = probe(if retrying { retry } else { 5500 });
+        if token.check().is_err() {
+            break;
+        }
         if j == 0 {
             first_failed = value < 0;
         }
@@ -320,8 +365,8 @@ fn sample_lane(
         if tx.send((lane, value)).is_err() || reject {
             break;
         }
-        if j + 1 < n {
-            thread::sleep(ms(if lane == 3 { 125 } else { 25 }))
+        if j + 1 < n && token.wait(ms(if lane == 3 { 125 } else { 25 })).is_err() {
+            break;
         }
     }
 }
@@ -343,6 +388,18 @@ pub fn routed(
     retry: u64,
     route: Option<&route::Route>,
 ) -> Result<Series> {
+    routed_with(name, n, base, step, retry, route, &cancel::USER)
+}
+pub(super) fn routed_with(
+    name: &str,
+    n: usize,
+    base: i32,
+    step: i32,
+    retry: u64,
+    route: Option<&route::Route>,
+    token: &cancel::Token,
+) -> Result<Series> {
+    token.check()?;
     let report = |p: i32, m: &str, r: &str| {
         if base >= 0 {
             super::report(p, m, r)
@@ -357,8 +414,8 @@ pub fn routed(
         .timeout(ms(5500))
         .build()?;
     let cf = client()?;
-    let cold = Probe(&cold, route);
-    let cf = Probe(&cf, route);
+    let cold = Probe(&cold, route, token);
+    let cf = Probe(&cf, route, token);
     report(base, &format!("{} · проверка сервисов", short(name)), "");
     let count = match n {
         1 => 0,
@@ -387,9 +444,9 @@ pub fn routed(
                     n,
                     lane,
                     retry,
-                    early,
+                    (early, token),
                     tx,
-                    network_available,
+                    || token.check().is_ok() && network_available(),
                     |timeout| match lane {
                         0 => request(cl, "https://www.youtube.com/generate_204", 204, "", timeout),
                         1 => request(
@@ -438,7 +495,7 @@ pub fn routed(
                 );
             }
         }
-        cancelled()?;
+        token.check()?;
         ensure!(
             s[0].len() == if early.load(Ordering::Relaxed) { 2 } else { n },
             "Неполный замер"
@@ -449,7 +506,7 @@ pub fn routed(
         }
         Ok(())
     })?;
-    cancelled()?;
+    token.check()?;
     report(
         base + step,
         &format!(
@@ -467,6 +524,92 @@ pub fn routed(
         r.valid()?;
     }
     Ok(s)
+}
+#[cfg(test)]
+fn accept_local(listener: &std::net::TcpListener) -> Result<std::net::TcpStream> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < ms(2500) => {
+                thread::sleep(ms(5))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(ms(2500)))?;
+    ensure!(stream.read(&mut [0; 1024])? > 0);
+    Ok(stream)
+}
+#[test]
+fn loopback_preserves_status_headers_and_prefix_validation() -> Result<()> {
+    use std::net::TcpListener;
+    let cl = client()?;
+    let http = Probe(&cl, None, &cancel::USER);
+    for (data, prefix, status) in [
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Check: ok\r\n\r\nbody"[..],
+            None,
+            200,
+        ),
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 50000\r\nX-Check: ok\r\n\r\n\xff\xd8"[..],
+            Some(2),
+            200,
+        ),
+        (
+            &b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nX-Check: ok\r\n\r\n"
+                [..],
+            None,
+            302,
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        thread::scope(|scope| -> Result<()> {
+            let server = scope.spawn(|| -> Result<()> {
+                let mut stream = accept_local(&listener)?;
+
+                stream.write_all(data)?;
+                Ok(())
+            });
+            let response = http.send(&url, false, 3000, prefix)?;
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers()["x-check"], "ok");
+            let expected = if prefix.is_some() {
+                &b"\xff\xd8"[..]
+            } else if status == 302 {
+                &b""[..]
+            } else {
+                &b"body"[..]
+            };
+            assert_eq!(response.bytes()?.as_ref(), expected);
+            server.join().unwrap()
+        })?;
+    }
+    Ok(())
+}
+#[test]
+fn cancelling_an_incomplete_http_body_does_not_wait_for_socket_timeout() -> Result<()> {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let token = cancel::USER.child();
+    let cl = client()?;
+    thread::scope(|scope| -> Result<()> {
+        let task = scope.spawn(|| Probe(&cl, None, &token).send(&url, false, 5500, None));
+        let mut connection = accept_local(&listener)?;
+
+        connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\npartial")?;
+        thread::sleep(ms(50));
+        let stop = Instant::now();
+        token.stop();
+        assert!(task.join().unwrap().unwrap_err().is::<cancel::Cancelled>());
+        assert!(stop.elapsed() < ms(1000));
+        Ok(())
+    })
 }
 #[test]
 fn tails() {
@@ -509,9 +652,9 @@ fn ranking() {
         grade(&parse("ALT|3|599,599,599|599,599,599|100,100,100")),
         "Нормально"
     );
-    assert_eq!(score(&parse("ALT|3|142,131,89|203,137,151|71,68,70")), 428);
+    assert_eq!(score(&parse("ALT|3|142,131,89|203,137,151|71,68,70")), 443);
     let mut s = parse("ALT|3|150,160,170|100,100,100|48,50,52");
-    assert_eq!(score(&s), 366);
+    assert_eq!(score(&s), 368);
     assert_eq!(s, parse(&row("ALT", &s)));
     s[2][1] = -1;
     assert!(score(&s) > 2000);
@@ -563,7 +706,7 @@ fn mandatory_lane_rejection() {
             n,
             lane,
             retry,
-            &early,
+            (&early, &cancel::USER),
             tx,
             || online,
             |timeout| {
@@ -600,7 +743,7 @@ fn early_stop_keeps_two_complete_rounds() {
             3,
             lane,
             2500,
-            &early,
+            (&early, &cancel::USER),
             tx.clone(),
             || true,
             |_| {

@@ -10,6 +10,7 @@ use tokio::net::TcpSocket;
 pub const FIRST: u16 = 41000;
 pub const PORTS: u16 = 2000;
 pub const MAX: usize = 4;
+const MAX_PORT_RETRIES: usize = 12;
 static NEXT: [AtomicUsize; MAX] = [const { AtomicUsize::new(0) }; MAX];
 #[derive(Clone, Copy)]
 pub struct Lane {
@@ -18,6 +19,10 @@ pub struct Lane {
     pub count: u16,
 }
 impl Lane {
+    fn port(self, offset: usize) -> u16 {
+        self.first + (offset % usize::from(self.count)) as u16
+    }
+
     pub fn index(self) -> usize {
         self.slot
     }
@@ -35,7 +40,7 @@ impl Lane {
     }
 }
 type Sender = http1::SendRequest<Empty<Bytes>>;
-static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+pub(super) static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -64,30 +69,44 @@ impl Route {
         );
         Ok(())
     }
+    // Windows can report WSAEADDRINUSE on connect even after a successful bind.
+    // If the local conflict persists, discard the probe without penalizing a profile.
+    fn retry_port(&self, error: &std::io::Error, retries: usize) -> bool {
+        if error.raw_os_error() != Some(10048) {
+            return false;
+        }
+        if retries < MAX_PORT_RETRIES {
+            return true;
+        }
+        self.exhausted.store(true, Relaxed);
+        false
+    }
+
     async fn connect(&self, host: &str) -> Result<Sender> {
         let addr = tokio::net::lookup_host((host, 443))
             .await?
             .find(|a| a.is_ipv4())
             .context("нет IPv4")?;
-        let socket = TcpSocket::new_v4()?;
-        let start = self.lane.first;
-        let size = self.lane.count;
-        let offset = NEXT[self.lane.slot].fetch_add(1, Relaxed);
-        if !(0..size).any(|n| {
-            socket
-                .bind(
-                    (
-                        [0, 0, 0, 0],
-                        start + ((offset + n as usize) % size as usize) as u16,
-                    )
-                        .into(),
-                )
-                .is_ok()
-        }) {
-            self.exhausted.store(true, Relaxed);
-            bail!("нет портов")
-        }
-        let stream = socket.connect(addr).await?;
+        // Spread successive workers across the same lane. The surrounding request
+        // timeout and cancellation token cover all attempts together.
+        let seed = (std::process::id() as usize).wrapping_mul(113) / 4;
+        let mut retries = 0;
+        let stream = loop {
+            let socket = TcpSocket::new_v4()?;
+            let offset = NEXT[self.lane.slot].fetch_add(1, Relaxed).wrapping_add(seed);
+            if !(0..usize::from(self.lane.count)).any(|n| {
+                let port = self.lane.port(offset.wrapping_add(n));
+                socket.bind(([0, 0, 0, 0], port).into()).is_ok()
+            }) {
+                self.exhausted.store(true, Relaxed);
+                bail!("нет портов")
+            }
+            match socket.connect(addr).await {
+                Ok(stream) => break stream,
+                Err(e) if self.retry_port(&e, retries) => retries += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
         stream.set_nodelay(true)?;
         let tls = self.tls.connect(host, stream).await?;
         let (sender, connection) = http1::handshake(TokioIo::new(tls)).await?;
@@ -102,11 +121,12 @@ impl Route {
         head: bool,
         timeout: u64,
         prefix: Option<usize>,
+        token: &cancel::Token,
     ) -> Result<reqwest::blocking::Response> {
         let uri = url.parse::<Uri>()?;
         let host = uri.host().context("host")?;
         let keep = host == "speed.cloudflare.com" && prefix.is_none();
-        let response = RT.block_on(async {
+        let response = token.run(async {
             tokio::time::timeout(ms(timeout), async {
                 let cached = if keep {
                     self.cf.lock().unwrap().take()
@@ -147,8 +167,39 @@ impl Route {
                 }
                 Ok::<_, anyhow::Error>(hyper::Response::from_parts(parts, bytes))
             })
-            .await
-        })??;
+            .await?
+        })?;
         Ok(response.into())
     }
+}
+
+#[test]
+fn local_port_conflicts_are_bounded_and_invalidate_the_probe() -> Result<()> {
+    let route = Route::new(Lane::new(1, 2)?)?;
+    let conflict = std::io::Error::from_raw_os_error(10048);
+    assert!(!route.retry_port(&std::io::Error::from_raw_os_error(10060), 0));
+    for i in 0..MAX_PORT_RETRIES {
+        assert!(route.retry_port(&conflict, i));
+        route.valid()?;
+    }
+    assert!(!route.retry_port(&conflict, MAX_PORT_RETRIES));
+    assert!(route.valid().is_err());
+    Ok(())
+}
+
+#[test]
+fn port_selection_wraps_inside_each_lane() -> Result<()> {
+    for width in [1, 2, 4] {
+        for slot in 0..width {
+            let lane = Lane::new(slot, width)?;
+            let ports = lane.first..lane.first + lane.count;
+            for start in [0, 137, usize::MAX - 4] {
+                for n in 0..usize::from(lane.count) {
+                    assert!(ports.contains(&lane.port(start.wrapping_add(n))));
+                }
+            }
+            assert_eq!(lane.port(lane.count.into()), lane.first);
+        }
+    }
+    Ok(())
 }

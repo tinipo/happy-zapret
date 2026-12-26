@@ -1,0 +1,323 @@
+use super::*;
+
+// None = outside an operation. A guarded job may only touch its initial
+// instance or a process whose creation time it recorded during this job.
+#[derive(Clone, Default)]
+pub(super) struct Guard {
+    pub expected: Option<String>,
+    pub touched: bool,
+}
+impl Guard {
+    pub fn check(&self, current: Option<&str>) -> Result<()> {
+        ensure!(self.expected.as_deref() == current, "профиль изменён извне");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restore {
+    Untouched,
+    Stopped,
+    Restart(bool),
+}
+
+fn plan(guard: &Guard, current: Option<&str>, original: Option<bool>) -> Result<Restore> {
+    if !guard.touched {
+        return Ok(Restore::Untouched);
+    }
+    if current.is_some() {
+        guard.check(current)?
+    }
+    Ok(original.map_or(Restore::Stopped, Restore::Restart))
+}
+
+struct Snapshot {
+    profile: Profile,
+    running: Option<bool>,
+}
+impl Snapshot {
+    fn rollback(
+        self,
+        state: &mut Profile,
+        guard: &Guard,
+        current: Option<(u32, String)>,
+        stop: impl FnOnce(&Profile, u32, &str) -> Result<()>,
+        restart: impl FnOnce(&mut Profile, bool) -> Result<()>,
+    ) -> Result<()> {
+        let action = plan(
+            guard,
+            current.as_ref().map(|(_, id)| id.as_str()),
+            self.running,
+        )?;
+        if action == Restore::Untouched {
+            *state = self.profile;
+            return Ok(());
+        }
+        if let Some((pid, id)) = current {
+            ensure!(
+                state.owned == pid,
+                "активный процесс принадлежит другой операции"
+            );
+            stop(state, pid, &id)?;
+        }
+        report(
+            99,
+            if self.running.is_some() {
+                "Восстанавливаю предыдущий профиль"
+            } else {
+                "Восстанавливаю остановленное состояние"
+            },
+            "",
+        );
+        *state = self.profile;
+        state.owned = 0;
+        if let Restore::Restart(managed) = action {
+            restart(state, managed)?
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    pub(super) fn transaction(
+        &mut self,
+        work: impl FnOnce(&mut Profile) -> Result<()>,
+    ) -> Result<()> {
+        cancelled()?;
+        let initial = active(&self.root)?;
+        let prior = Snapshot {
+            profile: self.clone(),
+            running: initial.map(isolate::managed),
+        };
+        self.guard = Some(Guard {
+            expected: initial.map(isolate::identity).transpose()?,
+            touched: false,
+        });
+        let result = work(self);
+        let guard = self.guard.take().unwrap();
+        let Err(error) = result else { return Ok(()) };
+        let cancel = error.is::<cancel::Cancelled>();
+        if cancel {
+            report(98, "Завершаю запущенные процессы", "")
+        }
+        let recovery = (|| -> Result<()> {
+            let current = if guard.touched {
+                active(&self.root)?
+                    .map(|pid| isolate::identity(pid).map(|id| (pid, id)))
+                    .transpose()?
+            } else {
+                None
+            };
+            prior.rollback(
+                self,
+                &guard,
+                current,
+                |p, pid, id| terminate_known(pid, &p.root.join(r"bin\winws2.exe"), Some(id)),
+                |p, managed| p.launch_profile(&p.alt.clone(), managed),
+            )
+        })();
+
+        if let Err(e) = recovery {
+            bail!("{error:#} · ошибка восстановления: {e:#}")
+        }
+        if cancel {
+            bail!("Подбор отменён")
+        }
+        Err(error)
+    }
+
+    pub(super) fn activate_staged(&mut self, next: Profile) -> Result<()> {
+        self.transaction(move |p| {
+            p.stop()?;
+            p.root = next.root;
+            p.alt = next.alt;
+            p.owned = 0;
+            cancelled()?;
+            p.start(&p.alt.clone())?;
+            // check() saves active.txt only after successful verification.
+            p.check()
+        })
+    }
+}
+
+// Back up the two related history files only when a validated scan is ready.
+// active.txt is the last atomic write; no prior configuration is published
+// while candidates are still being checked.
+pub(super) fn commit_history(dir: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut before = vec![];
+    for name in ["comparison.txt", "pool.json"] {
+        let file = dir.join(name);
+        let bytes = match fs::read(&file) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        before.push((file, bytes));
+    }
+    let Err(e) = write() else { return Ok(()) };
+    let mut failures = vec![];
+    for (file, bytes) in before {
+        let restored = match bytes {
+            Some(original) if fs::read(&file).ok().as_ref() != Some(&original) => {
+                atomic(file, original)
+            }
+            None if file.exists() => fs::remove_file(file).map_err(Into::into),
+            _ => Ok(()),
+        };
+        if let Err(err) = restored {
+            failures.push(err.to_string())
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "{e:#} · ошибка восстановления истории: {}",
+        failures.join(", ")
+    );
+    Err(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stopped_never_restarts_and_foreign_instance_is_untouched() {
+        let mut guard = Guard {
+            expected: Some("12-start".into()),
+            touched: true,
+        };
+        for current in [None, Some("12-start")] {
+            assert_eq!(plan(&guard, current, None).unwrap(), Restore::Stopped);
+            for managed in [false, true] {
+                assert_eq!(
+                    plan(&guard, current, Some(managed)).unwrap(),
+                    Restore::Restart(managed)
+                )
+            }
+        }
+        assert!(plan(&guard, Some("12-reused"), Some(true)).is_err());
+        guard.touched = false;
+        assert_eq!(plan(&guard, None, Some(true)).unwrap(), Restore::Untouched);
+    }
+    #[test]
+    fn failed_import_restores_root_name_and_launch_mode_in_order() -> Result<()> {
+        for running in [None, Some(true), Some(false)] {
+            let backup = Snapshot {
+                profile: Profile {
+                    root: "old".into(),
+                    alt: "general (ALT3)".into(),
+                    ..Profile::default()
+                },
+                running,
+            };
+            let mut work = Profile {
+                root: "staged".into(),
+                alt: "general (ALT5)".into(),
+                owned: 42,
+                guard: None,
+            };
+            let guard = Guard {
+                expected: Some("42-start".into()),
+                touched: true,
+            };
+            let stopped = std::cell::Cell::new(false);
+            let mut launched = None;
+            backup.rollback(
+                &mut work,
+                &guard,
+                Some((42, "42-start".into())),
+                |p, pid, id| {
+                    assert_eq!(
+                        (p.root.as_path(), pid, id),
+                        (Path::new("staged"), 42, "42-start")
+                    );
+                    stopped.set(true);
+                    Ok(())
+                },
+                |p, managed| {
+                    assert!(stopped.get());
+                    assert_eq!(p.root, Path::new("old"));
+                    assert_eq!(p.alt, "general (ALT3)");
+                    assert!(p.guard.is_none());
+                    launched = Some(managed);
+                    Ok(())
+                },
+            )?;
+            assert!(stopped.get());
+            assert_eq!(work.root, Path::new("old"));
+            assert_eq!(work.alt, "general (ALT3)");
+            assert_eq!(work.owned, 0);
+            assert_eq!(launched, running);
+        }
+        Ok(())
+    }
+    #[test]
+    fn foreign_pid_or_failed_stop_never_launches_another_copy() {
+        for (pid, id) in [(42, "42-other-start"), (57, "42-start"), (42, "42-start")] {
+            let backup = Snapshot {
+                profile: Profile::default(),
+                running: Some(true),
+            };
+            let mut work = Profile {
+                owned: 42,
+                ..Profile::default()
+            };
+            let guard = Guard {
+                expected: Some("42-start".into()),
+                touched: true,
+            };
+            let mut attempts = 0;
+            let r = backup.rollback(
+                &mut work,
+                &guard,
+                Some((pid, id.into())),
+                |_, _, _| {
+                    attempts += 1;
+                    bail!("stop failed")
+                },
+                |_, _| panic!("restarted before cleanup"),
+            );
+            assert!(r.is_err());
+            assert_eq!(attempts, usize::from(pid == 42 && id == "42-start"));
+        }
+    }
+    #[test]
+    fn cancellation_between_history_and_active_commit_preserves_both_files() -> Result<()> {
+        let dir = env::temp_dir().join(format!("hz-cancel-{}", stamp()));
+        fs::create_dir(&dir)?;
+        for name in ["pool.json", "comparison.txt"] {
+            fs::write(dir.join(name), name)?;
+        }
+        let result = commit_history(&dir, || {
+            atomic(dir.join("pool.json"), "new tickets")?;
+            atomic(dir.join("comparison.txt"), "new comparison")?;
+            Err(cancel::Cancelled.into())
+        });
+        assert!(result.unwrap_err().is::<cancel::Cancelled>());
+        for name in ["pool.json", "comparison.txt"] {
+            assert_eq!(read(dir.join(name)), name);
+            fs::remove_file(dir.join(name))?;
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn failed_commit_restores_original_bytes_and_absence() -> Result<()> {
+        let dir = env::temp_dir().join(format!("hz-history-{}", stamp()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("comparison.txt");
+        fs::write(&file, b"old\r\n")?;
+        let pool = dir.join("pool.json");
+        let err = commit_history(&dir, || {
+            atomic(file.clone(), "replacement")?;
+            atomic(pool.clone(), "changed")?;
+            bail!("active.txt locked")
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "active.txt locked");
+        assert_eq!(fs::read(&file)?, b"old\r\n");
+        assert!(!pool.exists());
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+}

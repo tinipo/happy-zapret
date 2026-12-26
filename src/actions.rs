@@ -1,8 +1,11 @@
 static PROXY: Mutex<Option<(String, String)>> = Mutex::new(None);
 fn test_proxy() {
+    if cancelled().is_err() {return}
     let local = telegram().unwrap_or_else(|e| e.to_string());
+    if cancelled().is_err() {return}
     let _ = atomic(home().join("telegram-status.txt"), &local);
     let status = tg_release().unwrap_or_else(|_| "нет связи с GitHub".into());
+    if cancelled().is_err() {return}
     log(
         home().join("watch.log"),
         &format!("TGWSProxy · {local} · {status}"),
@@ -113,6 +116,11 @@ impl App {
             self.until = Some(Instant::now() + ms(2000));
             return;
         }
+        if let Err(e) = cancel::begin() {
+            self.progress = -1;
+            self.status = format!("{e:#}");
+            return;
+        }
         if matches!(job,"startup"|"check"|"scan"|"connected") || profile_id(job) {
             self.timer=CheckTimer::Running(Instant::now());
         }
@@ -123,7 +131,6 @@ impl App {
         self.until = None;
         self.toast = !self.setup && job != "self";
         *STATUS.lock().unwrap() = String::new();
-        let _ = fs::remove_file(home().join("cancel"));
         let auto = self.auto;
         let tg = self.tg;
         let src = if same(&P::from(&self.choice), &self.profile.root) && !self.choice.is_empty() {
@@ -191,6 +198,10 @@ impl App {
         ensure!(self.progress >= 0, "{}", self.status);
         Ok(())
     }
+    fn saved_measurements() -> impl Iterator<Item = String> {
+        [home().join("rust-result.txt"), vault().join("result.txt"), home().join("monitor-result.txt")]
+            .into_iter().map(read)
+    }
     fn restore_measurement(&mut self, reports: impl IntoIterator<Item = String>) {
         // A live scan can leave the last candidate's numbers on screen. Only a
         // completed measurement of the actual profile can replace that preview.
@@ -213,10 +224,10 @@ impl App {
             }
             let count = fields.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
             let data = parse(row);
-            if (1..=10).contains(&count) && data[..3].iter().all(|v| v.len() == count) {
+            if (1..=20).contains(&count) && data[..3].iter().all(|v| v.len() == count) {
                 self.data = data;
                 self.when = when.into();
-                break;
+                if count > 1 { break; }
             }
         }
     }
@@ -233,8 +244,7 @@ impl App {
             self.version = version(&self.profile.root);
             verified
         });
-        let files = [home().join("rust-result.txt"), vault().join("result.txt")];
-        self.restore_measurement(files.into_iter().filter(|_| verified).map(read));
+        self.restore_measurement(Self::saved_measurements().filter(|_| verified));
     }
     fn poll(&mut self) {
         self.tick = self.tick.wrapping_add(1);
@@ -287,7 +297,7 @@ impl App {
             self.poll_watch()
         }else if self.work.is_some() {
             let s = std::mem::take(&mut *STATUS.lock().unwrap());
-            if !s.is_empty() {
+            if !s.is_empty() && (self.status != "Отменяю проверку" || s.lines().next().is_some_and(|n| matches!(n, "-1" | "98" | "99" | "100"))) {
                 self.apply(&s)
             }
             if let Some((s, v)) = PROXY.lock().unwrap().take() {
@@ -393,14 +403,18 @@ impl App {
                 let mut next=self.search;
                 match id {
                     "width"=>next.cycle(),
-                    "watch-toggle"=>next.enabled=!next.enabled,
-                    _=>next.auto=!next.auto,
+                    "watch-toggle"=>next.enabled = !next.enabled,
+                    _=>next.auto = !next.auto,
                 }
                 ensure!(configure_watch(next),"ctrl + alt + L занято или трей недоступен");
                 if let Err(e)=next.save(){configure_watch(self.search);return Err(e)}
                 self.search=next;
                 if next.enabled && active(&self.profile.root).ok().flatten().is_some_and(|pid|!isolate::managed(pid)){self.inform("нужен перезапуск zapret","для изоляции профилей","трей → перезапустить zapret · когда будет удобно",8000);}
-                if !next.enabled && self.job=="watch" {atomic(home().join("cancel"),"1")?;}
+                if !next.enabled && matches!(self.job.as_str(),"watch"|"accept") {
+                    atomic(home().join("cancel"),"1")?;
+                    self.accept_queued = false;
+                    self.status = "Отменяю проверку".into();
+                }
             }
             "quick" => {
                 if ask("Проверить текущий профиль и до двух кандидатов? Связь может прерваться.")
@@ -492,7 +506,8 @@ impl App {
             }
             "cancel" => {
                 atomic(home().join("cancel"), "cancel")?;
-                self.status = "Отменяю…".into()
+                self.accept_queued = false;
+                self.status = "Отменяю проверку".into()
             }
             "details" => {
                 self.pool=Pool::load(&profiles(&self.profile.root));

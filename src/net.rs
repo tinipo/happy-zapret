@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr};
 use windows_sys::Win32::Storage::FileSystem::*;
 pub const ZAP_HASH: &str = "D684DD566FF286A4C4FC5615E06455058859F01E98142E2853468A9509AC3D70";
 const TG_HASH: &str = "859575CED24C65FADFA189BEF8C75611F3F0A149633E553320434625FA84D67A";
@@ -240,17 +240,7 @@ pub fn update(p: &mut Profile) -> Result<()> {
     transfer(&p.root, &q.root)?;
     ensure!(profiles(&q.root).contains(&p.alt), "Нет текущего профиля");
     cancelled()?;
-    let running = active(&p.root)?.is_some();
-    p.stop()?;
-    if let Err(e) = q.start(&p.alt).and_then(|_| q.check()) {
-        q.stop()?;
-        p.save()?;
-        if running {
-            p.start(&p.alt.clone())?
-        }
-        bail!("Обновление отменено · {e}")
-    }
-    Ok(())
+    p.activate_staged(q).context("Обновление отменено")
 }
 pub fn tgpath() -> P {
     let path = home().join(TG);
@@ -326,6 +316,7 @@ pub fn telegram() -> Result<String> {
             .collect::<Vec<_>>()
     };
     let start = || -> Result<()> {
+        cancelled()?;
         ensure!(
             unsafe { IsUserAnAdmin() } == 0,
             "Запустите без повышения прав"
@@ -341,7 +332,7 @@ pub fn telegram() -> Result<String> {
             if cfg.exists() {
                 break;
             }
-            thread::sleep(ms(250))
+            cancel::USER.wait(ms(250))?
         }
     }
     let c: Value = serde_json::from_str(&read(cfg)).context("Завершите настройку TGWSProxy")?;
@@ -358,18 +349,24 @@ pub fn telegram() -> Result<String> {
         start()?
     }
     for i in 0..32 {
+        cancelled()?;
         if let Some(n) = connections(&ids(), port, ip) {
             if i >= 12 || n > 0 {
-                TcpStream::connect_timeout(&addr, ms(2000))?;
+                cancel::USER.run(async { tokio::time::timeout(ms(2000), tokio::net::TcpStream::connect(addr)).await??; Ok(()) })?;
                 return Ok(format!("Порт {port} открыт  ·  внешних TCP: {n}"));
             }
         }
-        thread::sleep(ms(350))
+        cancel::USER.wait(ms(350))?
     }
     bail!("Нет ответа на порту {port}")
 }
 fn tg_api() -> Result<String> {
-    let r = release("tg-ws-proxy")?;
+    let r: Value = cancel::USER.run(async {
+        Ok(reqwest::Client::builder().user_agent("happy-zapret/2")
+            .no_proxy().timeout(ms(8000)).https_only(true).build()?
+            .get("https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest")
+            .send().await?.error_for_status()?.json().await?)
+    })?;
     let v = r["tag_name"]
         .as_str()
         .context("Нет версии")?
@@ -750,14 +747,15 @@ pub fn tg_release() -> Result<String> {
         return Ok(cached);
     }
     let result = tg_api().or_else(|_| -> Result<String> {
-        let cl = reqwest::blocking::Client::builder()
+        cancelled()?;
+        let cl = reqwest::Client::builder()
             .user_agent("happy-zapret/2")
             .timeout(ms(7000))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let r = cl
-            .head("https://github.com/Flowseal/tg-ws-proxy/releases/latest")
-            .send()?;
+        let r = cancel::USER.run(async {
+            Ok(cl.head("https://github.com/Flowseal/tg-ws-proxy/releases/latest").send().await?)
+        })?;
         let tag = r
             .headers()
             .get("location")

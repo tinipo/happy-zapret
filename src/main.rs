@@ -16,12 +16,15 @@ use windows_sys::Win32::{
     System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+mod cancel;
 mod isolate;
 mod pool;
+mod recovery;
 mod route;
 #[cfg(test)]
 mod scaling;
 mod search;
+mod startup;
 use pool::Pool;
 mod bench;
 mod diagnostics;
@@ -227,6 +230,9 @@ fn processes(name: &str) -> Vec<(u32, P)> {
     }
 }
 fn terminate(pid: u32, path: &Path) -> Result<()> {
+    terminate_known(pid, path, None)
+}
+fn terminate_known(pid: u32, path: &Path, identity: Option<&str>) -> Result<()> {
     unsafe {
         let h = Handle(OpenProcess(
             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | 0x100000,
@@ -240,6 +246,12 @@ fn terminate(pid: u32, path: &Path) -> Result<()> {
                 && same(&P::from(string(&b)), path),
             "Процесс изменился"
         );
+        if let Some(expected) = identity {
+            ensure!(
+                isolate::handle_identity(pid, h.0)? == expected,
+                "процесс изменился"
+            );
+        }
         ensure!(
             TerminateProcess(h.0, 0) != 0 && WaitForSingleObject(h.0, 4500) == 0,
             "Не удалось остановить процесс"
@@ -294,12 +306,9 @@ fn active(root: &Path) -> Result<Option<u32>> {
     }
 }
 fn cancelled() -> Result<()> {
-    ensure!(
-        !*FIXED || !home().join("cancel").exists(),
-        "Проверка отменена"
-    );
-    Ok(())
+    cancel::USER.check()
 }
+
 static FIXED: LazyLock<bool> = LazyLock::new(|| env::args().nth(1).as_deref() == Some("/fixed"));
 static STATUS: Mutex<String> = Mutex::new(String::new());
 fn report(n: i32, msg: &str, row: &str) {
@@ -329,6 +338,7 @@ struct Profile {
     root: P,
     alt: String,
     owned: u32,
+    guard: Option<recovery::Guard>,
 }
 impl Profile {
     fn load() -> Result<Self> {
@@ -350,6 +360,7 @@ impl Profile {
             root,
             alt,
             owned: 0,
+            guard: None,
         })
     }
     fn save(&self) -> Result<()> {
@@ -369,14 +380,24 @@ impl Profile {
         }
         Ok(())
     }
-    fn stop(&self) -> Result<()> {
-        if let Some(id) = active(&self.root)? {
+    fn stop(&mut self) -> Result<()> {
+        let current = active(&self.root)?;
+        if let Some(guard) = &self.guard {
+            cancelled()?;
+            guard.check(current.map(isolate::identity).transpose()?.as_deref())?;
+        }
+        if let Some(id) = current {
             ensure!(
                 id == self.owned || isolate::managed(id) || title(id).ends_with(&self.alt),
                 "Профиль изменён извне"
             );
-            terminate(id, &self.root.join(r"bin\winws2.exe"))?;
-            // terminate() already waited for the original process handle.
+            let identity = self.guard.as_ref().and_then(|g| g.expected.as_deref());
+            terminate_known(id, &self.root.join(r"bin\winws2.exe"), identity)?;
+            if let Some(guard) = &mut self.guard {
+                guard.touched = true;
+                guard.expected = None;
+            }
+            self.owned = 0;
         }
         Ok(())
     }
@@ -388,6 +409,10 @@ impl Profile {
             profiles(&self.root).iter().any(|x| x == a) && active(&self.root)?.is_none(),
             "Профиль недоступен или zapret уже работает"
         );
+        if let Some(guard) = &self.guard {
+            cancelled()?;
+            guard.check(None)?
+        }
         self.alt = a.to_owned();
         if isolate_main {
             let attempt = isolate::launcher(&self.root, a).and_then(|launch| {
@@ -400,6 +425,7 @@ impl Profile {
             match attempt {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
+                Err(e) if e.is::<cancel::Cancelled>() => return Err(e),
                 Err(e) if active(&self.root)?.is_none() => {
                     log(
                         vault().join("service.log"),
@@ -423,7 +449,11 @@ impl Profile {
                         vault().join("service.log"),
                         &format!("{e:#} · повтор через {delay} мс"),
                     );
-                    thread::sleep(ms(delay));
+                    if self.guard.is_some() {
+                        cancel::USER.wait(ms(delay))?
+                    } else {
+                        thread::sleep(ms(delay))
+                    }
                     ensure!(active(&self.root)?.is_none(), "профиль изменён извне");
                 }
                 result => return result,
@@ -432,33 +462,47 @@ impl Profile {
         self.spawn_once(launch)
     }
     fn spawn_once(&mut self, launch: &isolate::Launcher) -> Result<()> {
-        let mut cmd = hidden(sys("cmd.exe"))
-            .current_dir(&self.root)
-            .env("NO_UPDATE_CHECK", "1")
-            .args(["/d", "/c"])
-            .raw_arg(format!("\"\"{}.bat\"\"", launch.0))
-            .spawn()?;
-        let t = Instant::now();
-        while cmd.try_wait()?.is_none() {
-            if t.elapsed() > ms(12500) {
-                cmd.kill()?;
-                bail!("Истекло время запуска")
-            }
-            thread::sleep(ms(25));
+        if self.guard.is_some() {
+            cancelled()?
         }
-        let status = cmd.wait()?;
-        ensure!(status.success(), "ошибка запуска bat · {status}");
+        let token = self.guard.as_ref().map(|_| &*cancel::USER);
+        let mut cmd = startup::Launch::spawn(
+            hidden(sys("cmd.exe"))
+                .current_dir(&self.root)
+                .env("NO_UPDATE_CHECK", "1")
+                .args(["/d", "/c"])
+                .raw_arg(format!("\"\"{}.bat\"\"", launch.0)),
+        )?;
+        cmd.wait(token, ms(12500))?;
         let begin = Instant::now();
-        while active(&self.root)?.is_none() && begin.elapsed() < ms(2500) {
-            thread::sleep(ms(25));
+        let pid = loop {
+            if let Some(t) = token {
+                t.check()?
+            }
+            if let Some(id) = active(&self.root)? {
+                break id;
+            }
+            if begin.elapsed() >= ms(2500) {
+                return Err(isolate::StartupFailure(format!(
+                    "{} · процесс не запустился",
+                    short(&self.alt)
+                ))
+                .into());
+            }
+            thread::sleep(ms(25))
+        };
+        cmd.check(pid)?;
+        let identity = isolate::identity(pid)?;
+        if let Some(t) = token {
+            t.wait(ms(350))?
+        } else {
+            thread::sleep(ms(350))
         }
-        let pid = active(&self.root)?.ok_or_else(|| {
-            isolate::StartupFailure(format!("{} · процесс не запустился", short(&self.alt)))
-        })?;
-        self.owned = pid;
-        thread::sleep(ms(350));
         match active(&self.root)? {
-            Some(id) => ensure!(id == pid, "профиль изменён извне"),
+            Some(id) => ensure!(
+                id == pid && isolate::identity(id)? == identity,
+                "профиль изменён извне"
+            ),
             None => {
                 return Err(isolate::StartupFailure(format!(
                     "{} · процесс завершился при запуске",
@@ -468,13 +512,26 @@ impl Profile {
             }
         }
         if launch.1.is_some() {
-            atomic(vault().join("isolated.pid"), isolate::identity(pid)?)?;
+            atomic(vault().join("isolated.pid"), &identity)?
+        }
+        if let Some(t) = token {
+            t.check()?
+        }
+        cmd.commit()?;
+        self.owned = pid;
+        if let Some(guard) = &mut self.guard {
+            guard.touched = true;
+            guard.expected = Some(identity);
         }
         Ok(())
     }
     fn complete(&self, s: &Series, msg: &str) -> Result<()> {
         cancelled()?;
-        ensure!(active(&self.root)?.is_some(), "zapret остановлен");
+        let pid = active(&self.root)?.context("zapret остановлен")?;
+        if let Some(guard) = &self.guard {
+            guard.check(Some(&isolate::identity(pid)?))?
+        }
+        cancelled()?;
         self.save()?;
         report(
             100,
@@ -499,7 +556,8 @@ impl Profile {
         if active(&self.root)?.is_none() {
             report(3, "Запускаю zapret", "");
             if self.start(&a).is_err() {
-                return self.scan("scan");
+                cancelled()?;
+                return self.run_search("scan", search::Settings::load().width);
             }
         }
         for i in 0..2 {
@@ -521,12 +579,14 @@ impl Profile {
             }
             if i == 0 {
                 report(48, "Ошибка подключения · повторяю проверку", "");
-                thread::sleep(ms(2200))
+                cancel::USER.wait(ms(2200))?;
             }
         }
-        ensure!(online(), "Сеть недоступна · профиль сохранён");
+        let available = online();
+        cancelled()?;
+        ensure!(available, "Сеть недоступна · профиль сохранён");
         report(3, "Ошибка · начинаю подбор профиля", "");
-        self.scan("scan")
+        self.run_search("scan", search::Settings::load().width)
     }
     fn control(&mut self, mode: &str) -> Result<()> {
         let alt = self.alt.clone();
@@ -536,6 +596,7 @@ impl Profile {
         if mode != "pause" && active(&self.root)?.is_none() {
             self.start(&alt)?;
         }
+        cancelled()?;
         self.save()?;
         report(
             100,
@@ -553,33 +614,7 @@ impl Profile {
     }
     fn scan_width(&mut self, mode: &str, width: usize) -> Result<()> {
         ensure!(matches!(width, 1 | 2 | 4), "неверное число потоков");
-        let old = self.alt.clone();
-        let original = active(&self.root)?;
-        let result = self.run_search(mode, width);
-        // A protected scan never stops an externally changed process. Only restore
-        // after we actually touched the primary profile.
-        if let Err(e) = result {
-            if mode != "connected" && (self.alt != old || active(&self.root)? != original) {
-                if let Err(restore) = self.restore_profile(&old) {
-                    bail!("{e:#} · восстановление {}: {restore:#}", short(&old));
-                }
-            }
-            return Err(e);
-        }
-        Ok(())
-    }
-    fn restore_profile(&mut self, old: &str) -> Result<()> {
-        if let Some(pid) = active(&self.root)? {
-            if self.alt == old && pid == self.owned {
-                return self.save();
-            }
-            ensure!(pid == self.owned, "профиль изменён извне");
-            self.stop()?;
-        }
-        // Keep the restored profile usable by Wi-Fi and monitoring. start()
-        // falls back to the original BAT if the managed launch fails.
-        self.start(old)?;
-        self.save()
+        self.transaction(|p| p.run_search(mode, width))
     }
 }
 fn main() {
@@ -650,11 +685,11 @@ fn run() -> Result<()> {
         p.detect()?;
         report(1, "Проверяю профиль…", "");
         return match arg {
-            "check" => p.check(),
+            "check" => p.transaction(Profile::check),
             "scan" => match mode.as_str() {
                 "current" => p.current_only(),
-                "watch" | "accept" => p.watch(mode == "accept"),
-                "pause" | "restart" | "resume" => p.control(&mode),
+                "watch" | "accept" => p.transaction(|p| p.watch(mode == "accept")),
+                "pause" | "restart" | "resume" => p.transaction(|p| p.control(&mode)),
                 _ => p.scan(&mode),
             },
             "update" => update(&mut p),
@@ -687,7 +722,7 @@ fn shortlist(profiles: &[String], old: &str, table: &str) -> Vec<String> {
             let cost = score(&s);
             let name = line.split('|').next()?;
             let p = profiles.iter().find(|a| short(a) == name)?;
-            (cost >= 0).then_some((s[0].len() != 10, cost, p))
+            (cost >= 0).then_some((s[0].len() < 10, cost, p))
         })
         .collect::<Vec<_>>();
     ranked.sort();

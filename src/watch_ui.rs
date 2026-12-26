@@ -34,8 +34,12 @@ impl App {
         if accept && (self.search.auto || !search::pending().exists()) {
             return;
         }
+        if let Err(e) = cancel::begin() {
+            self.inform("проверка не началась", &format!("{e:#}"), "", 4500);
+            return;
+        }
         self.job = if accept { "accept" } else { "watch" }.into();
-        let _ = fs::remove_file(home().join("cancel"));
+
         STATUS.lock().unwrap().clear();
         if accept {
             self.inform(
@@ -55,7 +59,13 @@ impl App {
     }
     fn watch_message(&mut self, s: &str) {
         let msg = s.lines().nth(1).unwrap_or_default();
-        if let Some(name) = msg.strip_prefix("замена готова · ") {
+        if matches!(s.lines().next(), Some("98" | "99")) || msg == "Подбор отменён" {
+            self.status = msg.into();
+            self.revision = self.revision.wrapping_add(1);
+        } else if let Some(name) = msg.strip_prefix("только вручную · ") {
+            self.inform("нужен ваш выбор", &format!("{name} · есть компромисс"),
+                "текущий профиль сохранён · выбор через трей", 8500);
+        } else if let Some(name) = msg.strip_prefix("замена готова · ") {
             self.inform(
                 "обнаружены проблемы",
                 &format!("подобран {name}"),
@@ -91,6 +101,16 @@ impl App {
         }
     }
     fn apply_watch_sample(&mut self, sample: &str) {
+        let name = sample.lines().nth(2).and_then(|row| row.split('|').next());
+        if name == Some(self.alt.as_str()) && self.data[0].len() > 1 {
+            if cancelled().is_ok() {
+                if let Some(message)=sample.lines().nth(1) {
+                    self.status = message.into();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            return;
+        }
         self.apply(sample);
         self.timer = CheckTimer::Idle;
     }
@@ -102,7 +122,7 @@ impl App {
             }
         }
         let s = std::mem::take(&mut *STATUS.lock().unwrap());
-        if self.search.enabled {
+        if self.search.enabled || matches!(s.lines().next(), Some("-1" | "98" | "99")) {
             self.watch_message(&s);
         }
     }
@@ -118,7 +138,9 @@ impl App {
             self.drain_watch();
             if let Err(e) = result {
                 log(home().join("watch.log"), &e.to_string());
-                if self.search.enabled {
+                if e.is::<cancel::Cancelled>() {
+                    self.status = "Подбор отменён".into();
+                } else if self.search.enabled {
                     self.inform(
                         "замена не выполнена",
                         "ошибка проверки",
@@ -129,7 +151,9 @@ impl App {
             }
             if let Ok(p) = Profile::load() {
                 self.profile = p;
-                self.alt = short(&self.profile.alt).into();
+                if self.alt != short(&self.profile.alt) {
+                    self.restore_measurement(Self::saved_measurements());
+                }
             }
             self.job.clear();
             self.revision = self.revision.wrapping_add(1);
@@ -149,6 +173,42 @@ fn monitor_updates_main_without_notification() {
         assert_eq!(a.alt, "ALT5");
         assert_ne!(a.report_id, rev);
     }
+}
+#[test]
+fn monitor_preserves_detail_across_polls_and_restart() {
+    let mut a = App::new(true);
+    a.profile.alt = "general (ALT7)".into();
+    let detail = "100\nготово\nALT7|5|100,120,110,110,130|100,99,98,97,96|60,63,64,65,66\n10:30";
+    let monitor = "100\nмониторинг\nALT7|1|-1|98|63\n10:31";
+    a.apply(detail);
+    let old=a.data.clone();
+    let rev=a.report_id;
+    a.apply_watch_sample(monitor);
+    assert_eq!(a.report_id,rev);
+    assert_eq!(a.status,"мониторинг");
+    assert_eq!(a.data,old);
+    assert_eq!(a.when,"10:30");
+    a.restore_measurement([monitor.to_owned(),detail.to_owned(),monitor.to_owned()]);
+    assert_eq!(a.data,old);
+    assert_eq!(a.when,"10:30");
+    a.apply_watch_sample("100\nновый профиль\nALT9|1|130|110|75\n10:32");
+    assert_eq!(a.alt,"ALT9");
+    assert_eq!(a.data[0],[130]);
+}
+#[test]
+fn compromise_is_informational_and_cancellation_is_not_a_failure() {
+    let mut a=App::new(true);
+    a.watch_message("100\nтолько вручную · ALT7\n");
+    let notice=a.notice.take().unwrap();
+    assert!(notice[1].contains("ALT7") && !notice[2].contains("ctrl"));
+    assert!(!a.accept_queued);
+    a.watch_message("98\nЗавершаю запущенные процессы\n");
+    assert_eq!(a.status,"Завершаю запущенные процессы");
+    a.watch_message("99\nВосстанавливаю предыдущий профиль\n");
+    assert_eq!(a.status,"Восстанавливаю предыдущий профиль");
+    a.watch_message("-1\nПодбор отменён\n");
+    assert!(a.notice.is_none());
+    assert_eq!(a.status,"Подбор отменён");
 }
 #[test]
 fn replacement_notice() {

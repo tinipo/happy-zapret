@@ -1,6 +1,6 @@
 [package]
 name="happy-zapret-setup"
-version="2.5.1"
+version="2.5.2"
 edition="2021"
 [dependencies]
 tokio={version="1",features=["rt-multi-thread","time","net"]}

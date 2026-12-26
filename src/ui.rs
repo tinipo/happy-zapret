@@ -317,16 +317,11 @@ impl App {
             version,
         };
         if !setup {
-            for file in [home().join("rust-result.txt"), vault().join("result.txt")] {
-                let s = read(file);
-                if s.lines().next() == Some("100")
-                    && s.lines()
-                        .nth(2)
-                        .is_some_and(|x| x.starts_with(&format!("{}|", a.alt)))
-                {
-                    a.apply(&s);
-                    break;
-                }
+            a.restore_measurement(Self::saved_measurements());
+            if !a.data[0].is_empty() {
+                a.progress = 100;
+                a.status = format!("{} · {}", a.alt, grade(&a.data));
+                a.fresh_measurement = true;
             }
         }
         a
@@ -404,7 +399,7 @@ impl App {
             (
                 s[0].is_empty(),
                 score(s) < 0,
-                s[0].len() != 10,
+                s[0].len() < 10,
                 score(s) as u32,
             )
         });
@@ -1243,7 +1238,7 @@ impl App {
                         if a.len() > 16 { 12 } else { 14 },
                         &format!(
                             "{a}{}{}",
-                            if s[0].len() == 10 { " ★" } else { "" },
+                            if s[0].len() >= 10 { " ★" } else { "" },
                             if active { " •" } else { "" }
                         ),
                     );

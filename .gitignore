@@ -13,6 +13,8 @@ status.txt
 result.txt
 comparison.txt
 rust-result.txt
+monitor-result.txt
+probe-times.json
 glass.txt
 mode.txt
 telegram-status.txt

@@ -73,10 +73,15 @@ pub fn launcher(root: &Path, a: &str) -> Result<Launcher> {
 pub fn identity(pid: u32) -> Result<String> {
     unsafe {
         let h = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+        handle_identity(pid, h.0)
+    }
+}
+pub(super) fn handle_identity(pid: u32, handle: HANDLE) -> Result<String> {
+    unsafe {
         let mut times = [FILETIME::default(); 4];
         ensure!(
             GetProcessTimes(
-                h.0,
+                handle,
                 &mut times[0],
                 &mut times[1],
                 &mut times[2],
@@ -99,8 +104,25 @@ impl Options {
             separate_dynamic_ports(),
             "не удалось отделить тестовые порты от системных"
         );
-        let out=hidden(sys("cmd.exe")).current_dir(root).args(["/d","/c"]).raw_arg("call service.bat load_game_filter >nul & call service.bat load_youtube_ws >nul & set GameFilter & set YoutubeWS").output()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        cancelled()?;
+        let mut cmd=startup::Launch::spawn(hidden(sys("cmd.exe")).current_dir(root).args(["/d","/c"])
+            .raw_arg("call service.bat load_game_filter >nul & call service.bat load_youtube_ws >nul & set GameFilter & set YoutubeWS")
+            .stdout(std::process::Stdio::piped()))?;
+        let mut stdout = cmd.child.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            use std::io::Read;
+            let mut data = Vec::new();
+            stdout.by_ref().take(65536).read_to_end(&mut data)?;
+            Ok::<_, std::io::Error>(data)
+        });
+        let result = cmd.wait(Some(&cancel::USER), ms(12500));
+        drop(cmd);
+        let data = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("ошибка чтения настроек"))??;
+        result?;
+        let text = String::from_utf8_lossy(&data).into_owned();
+
         ensure!(
             text.contains("GameFilterTCP=") && text.contains("GameFilterUDP="),
             "формат service.bat не поддерживается"
@@ -152,24 +174,35 @@ impl Options {
         n: usize,
         retry: u64,
     ) -> Result<Series> {
-        cancelled()?;
+        self.test_with(root, name, lane, n, retry, &cancel::USER)
+    }
+    pub fn test_with(
+        &self,
+        root: &Path,
+        name: &str,
+        lane: Lane,
+        n: usize,
+        retry: u64,
+        token: &cancel::Token,
+    ) -> Result<Series> {
+        token.check()?;
         let args = self.args(&read(root.join(format!("{name}.bat"))), lane)?;
         let dir = root.join("bin");
         // Stagger driver opens, but keep the measurement windows concurrent.
         let slot = lane.index();
         if slot >= 2 {
-            thread::sleep(ms(65 * (slot - 1) as u64));
+            token.wait(ms(65 * (slot - 1) as u64))?;
         }
         for attempt in 0..3 {
-            cancelled()?;
-            match self.attempt(&dir, name, lane, n, retry, &args) {
+            token.check()?;
+            match self.attempt(&dir, name, lane, (n, retry), &args, token) {
                 Err(e) if attempt < 2 && e.is::<StartupFailure>() => {
                     if *FIXED {
                         log(vault().join("service.log"), &e.to_string());
                     }
                     #[cfg(test)]
                     super::scaling::failure(&e.to_string());
-                    thread::sleep(ms(180 + slot as u64 * 90 + attempt * 360));
+                    token.wait(ms(180 + slot as u64 * 90 + attempt * 360))?;
                 }
                 res => return res,
             }
@@ -181,9 +214,9 @@ impl Options {
         dir: &Path,
         name: &str,
         lane: Lane,
-        n: usize,
-        retry: u64,
+        (n, retry): (usize, u64),
         args: &str,
+        token: &cancel::Token,
     ) -> Result<Series> {
         // Never leave an isolated worker behind if Windows terminates the task.
         let job = unsafe {
@@ -201,7 +234,7 @@ impl Options {
             job
         };
         let mut child = hidden(dir.join("winws2.exe"))
-            .current_dir(&dir)
+            .current_dir(dir)
             .stderr(std::process::Stdio::piped())
             .raw_arg(args)
             .spawn()?;
@@ -223,14 +256,14 @@ impl Options {
                 unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0,
                 "не удалось ограничить процесс проверки"
             );
-            thread::sleep(ms(350));
+            token.wait(ms(350))?;
             if let Some(code) = child.try_wait()? {
                 return Err(
                     StartupFailure(format!("{} не запустился ({code})", short(name))).into(),
                 );
             }
             let route = Route::new(lane)?;
-            let samples = routed(name, n, -1, 0, retry, Some(&route))?;
+            let samples = routed_with(name, n, -1, 0, retry, Some(&route), token)?;
             ensure!(child.try_wait()?.is_none(), "профиль остановлен");
             Ok(samples)
         })();
