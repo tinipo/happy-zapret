@@ -16,7 +16,12 @@ use windows_sys::Win32::{
     System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+mod isolate;
 mod pool;
+mod route;
+#[cfg(test)]
+mod scaling;
+mod search;
 use pool::Pool;
 mod bench;
 mod diagnostics;
@@ -48,7 +53,13 @@ fn known(id: &windows_sys::core::GUID) -> P {
         P::from(s)
     }
 }
+#[cfg(test)]
+static LAB_STATE: std::sync::OnceLock<P> = std::sync::OnceLock::new();
 fn vault() -> P {
+    #[cfg(test)]
+    if let Some(dir) = LAB_STATE.get() {
+        return dir.clone();
+    }
     known(&FOLDERID_ProgramFiles).join(NAME)
 }
 fn exe() -> P {
@@ -143,6 +154,9 @@ fn caption(s: &str) -> String {
             result.extend(c.to_lowercase());
             rest = &rest[c.len_utf8()..];
         }
+    }
+    if result.contains("ctrl + alt + l") {
+        result = result.replace("ctrl + alt + l", "ctrl + alt + L");
     }
     result
 }
@@ -291,6 +305,10 @@ static STATUS: Mutex<String> = Mutex::new(String::new());
 fn report(n: i32, msg: &str, row: &str) {
     let msg = msg.replace(['\r', '\n'], " ");
     let out = format!("{n}\n{msg}\n{row}\n{}", clock());
+    #[cfg(test)]
+    if let Some(dir) = LAB_STATE.get() {
+        log(dir.join("steps.log"), &msg);
+    }
     if *FIXED {
         log(vault().join("service.log"), &msg);
         if let Err(err) = atomic(vault().join("result.txt"), out) {
@@ -354,7 +372,7 @@ impl Profile {
     fn stop(&self) -> Result<()> {
         if let Some(id) = active(&self.root)? {
             ensure!(
-                id == self.owned || title(id).ends_with(&self.alt),
+                id == self.owned || isolate::managed(id) || title(id).ends_with(&self.alt),
                 "Профиль изменён извне"
             );
             terminate(id, &self.root.join(r"bin\winws2.exe"))?;
@@ -363,16 +381,62 @@ impl Profile {
         Ok(())
     }
     fn start(&mut self, a: &str) -> Result<()> {
+        self.launch_profile(a, true)
+    }
+    fn launch_profile(&mut self, a: &str, isolate_main: bool) -> Result<()> {
         ensure!(
             profiles(&self.root).iter().any(|x| x == a) && active(&self.root)?.is_none(),
             "Профиль недоступен или zapret уже работает"
         );
         self.alt = a.to_owned();
+        if isolate_main {
+            let attempt = isolate::launcher(&self.root, a).and_then(|launch| {
+                if launch.1.is_none() {
+                    return Ok(false);
+                }
+                self.spawn_profile(&launch)?;
+                Ok(true)
+            });
+            match attempt {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) if active(&self.root)?.is_none() => {
+                    log(
+                        vault().join("service.log"),
+                        &format!("{} · ошибка изоляции: {e:#} · штатный запуск", short(a)),
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // The unmodified BAT is also the recovery path if the driver rejects a filter.
+        self.spawn_profile(&isolate::Launcher(a.into(), None))
+            .with_context(|| format!("не запущен {}", short(a)))
+    }
+    fn spawn_profile(&mut self, launch: &isolate::Launcher) -> Result<()> {
+        // A newly started process can exit while the previous driver handle
+        // is being released. Never retry a live, replaced or unknown process.
+        for delay in [250, 750] {
+            match self.spawn_once(launch) {
+                Err(e) if e.is::<isolate::StartupFailure>() && active(&self.root)?.is_none() => {
+                    log(
+                        vault().join("service.log"),
+                        &format!("{e:#} · повтор через {delay} мс"),
+                    );
+                    thread::sleep(ms(delay));
+                    ensure!(active(&self.root)?.is_none(), "профиль изменён извне");
+                }
+                result => return result,
+            }
+        }
+        self.spawn_once(launch)
+    }
+    fn spawn_once(&mut self, launch: &isolate::Launcher) -> Result<()> {
         let mut cmd = hidden(sys("cmd.exe"))
             .current_dir(&self.root)
             .env("NO_UPDATE_CHECK", "1")
             .args(["/d", "/c"])
-            .raw_arg(format!("\"\"{a}.bat\"\""))
+            .raw_arg(format!("\"\"{}.bat\"\"", launch.0))
             .spawn()?;
         let t = Instant::now();
         while cmd.try_wait()?.is_none() {
@@ -382,14 +446,30 @@ impl Profile {
             }
             thread::sleep(ms(25));
         }
+        let status = cmd.wait()?;
+        ensure!(status.success(), "ошибка запуска bat · {status}");
         let begin = Instant::now();
         while active(&self.root)?.is_none() && begin.elapsed() < ms(2500) {
             thread::sleep(ms(25));
         }
-        let pid = active(&self.root)?.context("Профиль не запустился")?;
-        thread::sleep(ms(180));
-        ensure!(active(&self.root)? == Some(pid), "Профиль перезапущен");
+        let pid = active(&self.root)?.ok_or_else(|| {
+            isolate::StartupFailure(format!("{} · процесс не запустился", short(&self.alt)))
+        })?;
         self.owned = pid;
+        thread::sleep(ms(350));
+        match active(&self.root)? {
+            Some(id) => ensure!(id == pid, "профиль изменён извне"),
+            None => {
+                return Err(isolate::StartupFailure(format!(
+                    "{} · процесс завершился при запуске",
+                    short(&self.alt)
+                ))
+                .into())
+            }
+        }
+        if launch.1.is_some() {
+            atomic(vault().join("isolated.pid"), isolate::identity(pid)?)?;
+        }
         Ok(())
     }
     fn complete(&self, s: &Series, msg: &str) -> Result<()> {
@@ -402,6 +482,17 @@ impl Profile {
             &row(&self.alt, s),
         );
         Ok(())
+    }
+    fn current_only(&mut self) -> Result<()> {
+        let pid = active(&self.root)?.context("zapret остановлен · возобновите в трее")?;
+        let id = isolate::identity(pid)?;
+        let s = measure(&self.alt, 5, 4, 90)?;
+        cancelled()?;
+        ensure!(
+            active(&self.root)? == Some(pid) && isolate::identity(pid)? == id,
+            "профиль изменился во время проверки"
+        );
+        self.complete(&s, grade(&s))
     }
     fn check(&mut self) -> Result<()> {
         let a = self.alt.clone();
@@ -458,126 +549,37 @@ impl Profile {
         Ok(())
     }
     fn scan(&mut self, mode: &str) -> Result<()> {
-        ensure!(
-            matches!(mode, "quick" | "scan")
-                || profiles(&self.root).iter().any(|a| short(a) == mode),
-            "Профиль недоступен"
-        );
-        let old = self.alt.clone();
-        let result = self.try_scan(mode, &old);
-        if result.is_err() {
-            self.stop()?;
-            self.start(&old)?;
-            self.save()?
-        }
-        result
+        self.scan_width(mode, search::Settings::load().width)
     }
-    fn try_scan(&mut self, mode: &str, old: &str) -> Result<()> {
-        let mut list = profiles(&self.root);
-        let mut pool = Pool::load(&list);
-
-        if mode == "scan" {
-            pool.filter(&mut list);
+    fn scan_width(&mut self, mode: &str, width: usize) -> Result<()> {
+        ensure!(matches!(width, 1 | 2 | 4), "неверное число потоков");
+        let old = self.alt.clone();
+        let original = active(&self.root)?;
+        let result = self.run_search(mode, width);
+        // A protected scan never stops an externally changed process. Only restore
+        // after we actually touched the primary profile.
+        if let Err(e) = result {
+            if mode != "connected" && (self.alt != old || active(&self.root)? != original) {
+                if let Err(restore) = self.restore_profile(&old) {
+                    bail!("{e:#} · восстановление {}: {restore:#}", short(&old));
+                }
+            }
+            return Err(e);
         }
-        if mode == "quick" {
-            list.retain(|a| !pool.contains(short(a)));
-            list = shortlist(&list, old, &read(vault().join("comparison.txt")));
-        }
-        if let Some(a) = list.iter().find(|x| short(x) == mode) {
+        Ok(())
+    }
+    fn restore_profile(&mut self, old: &str) -> Result<()> {
+        if let Some(pid) = active(&self.root)? {
+            if self.alt == old && pid == self.owned {
+                return self.save();
+            }
+            ensure!(pid == self.owned, "профиль изменён извне");
             self.stop()?;
-            self.start(a)?;
-            let s = measure(a, 5, 8, 80)?;
-            return self.complete(&s, "Выбран вручную");
         }
-        let mut rows = vec![];
-        let mut outcomes: Vec<_> = list.iter().map(|name| (name, true)).collect();
-        let mut candidates = vec![];
-        let mut history = Vec::new();
-        for (i, a) in list.iter().enumerate() {
-            cancelled()?;
-            let p = 4 + (57 * i / list.len()) as i32;
-            report(
-                p,
-                &format!("Подбор {} из {} · {}", i + 1, list.len(), short(a)),
-                "",
-            );
-            self.stop()?;
-            if self.start(a).is_err() {
-                rows.push(short(a).to_string());
-                continue;
-            }
-            let s = measure_with_retry(a, 3, p, 2, retry_budget(&history))?;
-            if active(&self.root)?.is_none() {
-                rows.push(short(a).to_string());
-                continue;
-            }
-            outcomes[i].1 = score(&s) < 0;
-            rows.push(row(a, &s));
-            if score(&s) >= 0 {
-                history.push(med(&s[0]).max(med(&s[1])));
-                candidates.push((score(&s), a, i))
-            }
-        }
-        cancelled()?;
-        candidates.sort_by_key(|x| x.0);
-        if mode == "quick" {
-            for (_, a, index) in candidates {
-                cancelled()?;
-                if self.alt != *a || active(&self.root)?.is_none() {
-                    self.stop()?;
-                    if self.start(a).is_err() {
-                        continue;
-                    }
-                }
-                return self.complete(&parse(&rows[index]), "Быстрый подбор завершён");
-            }
-            bail!("Нет рабочего профиля в коротком списке");
-        }
-        let mut finalists = Vec::new();
-        // Keep both stages. A short sample and ten confirmation samples have different scores.
-        for (_, a, index) in candidates {
-            outcomes[index].1 = true;
-            cancelled()?;
-            if self.alt != *a || active(&self.root)?.is_none() {
-                self.stop()?;
-                if self.start(a).is_err() {
-                    rows[index] = short(a).into();
-                    continue;
-                }
-            }
-            let p = 64 + finalists.len() as i32 * 11;
-            let s = measure(a, 10, p, 10)?;
-            if active(&self.root)?.is_none() {
-                rows[index] = short(a).into();
-                continue;
-            }
-            rows[index] = row(a, &s);
-            if score(&s) >= 0 {
-                outcomes[index].1 = false;
-                finalists.push((score(&s), a, s));
-                if finalists.len() == 3 {
-                    break;
-                }
-            }
-        }
-        finalists.sort_by_key(|f| f.0);
-        cancelled()?;
-        // Never admit the whole list during a network outage. Still advance
-        // existing tickets, otherwise two dead profiles can starve the queue.
-        pool.finish(outcomes, !finalists.is_empty());
-        pool.save()?;
-        atomic(vault().join("comparison.txt"), rows.join("\n"))?;
-        for (_, a, s) in finalists {
-            cancelled()?;
-            if self.alt != *a || active(&self.root)?.is_none() {
-                self.stop()?;
-                if self.start(a).is_err() {
-                    continue;
-                }
-            }
-            return self.complete(&s, "Подбор завершён");
-        }
-        bail!("Нет рабочего профиля · возвращаю {}", short(old))
+        // Keep the restored profile usable by Wi-Fi and monitoring. start()
+        // falls back to the original BAT if the managed launch fails.
+        self.start(old)?;
+        self.save()
     }
 }
 fn main() {
@@ -636,6 +638,9 @@ fn run() -> Result<()> {
         } else {
             String::new()
         };
+        if !matches!(mode.as_str(), "watch" | "accept") {
+            let _ = fs::remove_file(search::pending());
+        }
         if mode == "clear_pool" {
             Pool::default().save()?;
             report(100, "пул очищен", "");
@@ -647,6 +652,8 @@ fn run() -> Result<()> {
         return match arg {
             "check" => p.check(),
             "scan" => match mode.as_str() {
+                "current" => p.current_only(),
+                "watch" | "accept" => p.watch(mode == "accept"),
                 "pause" | "restart" | "resume" => p.control(&mode),
                 _ => p.scan(&mode),
             },

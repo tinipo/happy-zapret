@@ -50,6 +50,7 @@ impl Page {
         }
     }
 }
+
 const PROFILE_ROWS: usize = 12;
 const SERVICES: [&str; 3] = ["YouTube", "Discord", "Cloudflare"];
 fn val(n: i32) -> String {
@@ -89,6 +90,9 @@ struct App {
     profile: Profile,
     art: Option<Art>,
     art_time: f64,
+    search: search::Settings,
+    notice: Option<[String; 3]>,
+    accept_queued: bool,
     auto_update: bool,
     auto_pending: bool,
     glass: usize,
@@ -107,6 +111,7 @@ struct App {
     probing: Option<JoinHandle<diagnostics::Diagnostics>>,
     tails: bool,
     history_stamp: String,
+    not_started: Vec<String>,
     pool: Pool,
     rows: Vec<(String, Series)>,
     offset: usize,
@@ -246,6 +251,9 @@ impl App {
             _ => None,
         };
         let mut a = Self {
+            search: search::Settings::load(),
+            notice: None,
+            accept_queued: false,
             auto_update: read(home().join("auto-update.txt")).trim() == "1",
             auto_pending: false,
             art_time: 0.,
@@ -274,6 +282,7 @@ impl App {
             choice,
             dirs,
             history_stamp: String::new(),
+            not_started: Vec::new(),
             pool: Pool::default(),
             rows: vec![],
             selected: None,
@@ -356,6 +365,13 @@ impl App {
     fn populate_history(&mut self, list: &[String], saved: &str, when: String) {
         self.pool = Pool::load(list);
         self.selected = None;
+        // A bare profile name in a legacy comparison means launch failed, not
+        // that this profile was absent from the scan. Never use the active
+        // profile's unrelated measurements as results for that run.
+        self.not_started = saved.lines()
+            .filter(|line| !line.contains('|') && list.iter().any(|a| short(a) == *line))
+            .map(str::to_owned)
+            .collect();
         self.rows = list
             .iter()
             .map(|p| {
@@ -368,8 +384,12 @@ impl App {
                 (id.to_owned(), data)
             })
             .collect();
-        if self.rows.iter().any(|(_, s)| !s[0].is_empty()) {
-            self.history_stamp = format!("Последнее сравнение   /   {when}");
+        let measured = self.rows.iter().filter(|(_, s)| !s[0].is_empty()).count();
+        if measured > 0 || !self.not_started.is_empty() {
+            self.history_stamp = format!("Последнее сравнение   /   {when}   ·   замеров {measured}");
+            if !self.not_started.is_empty() {
+                self.history_stamp.push_str(&format!("   ·   не запущено {}", self.not_started.len()));
+            }
         } else if let Some((_, data)) = self
             .rows
             .iter_mut()
@@ -454,7 +474,7 @@ impl App {
         let region = match page {
             Main | Setup => (644, 66, 208, 174),
             Compact => (302, 57, 100, 83),
-            Settings => (589, 71, 208, 174),
+            Settings => (571, 71, 208, 174),
             Toast => (299, 41, 134, 112),
             _ => unreachable!(),
         };
@@ -512,15 +532,15 @@ impl App {
         prog(c, 24, 490, 864, n);
     }
     fn expected_samples(&self) -> Option<usize> {
-        if self.work.is_none() || self.progress >= 100 {
-            None
-        } else if matches!(self.job.as_str(), "scan" | "check") && self.status.contains("из 10") {
-            Some(10)
-        } else if self.job == "scan" && self.progress < 64 {
-            Some(3)
-        } else {
-            Some(5)
+        // A batch status contains profile counts. Until a new sample arrives
+        // the cards still show the last measurement and its own denominator.
+        if self.work.is_none() || self.progress >= 100 || !self.fresh_measurement {
+            return None;
         }
+        self.status
+            .rsplit_once(" из ")
+            .and_then(|(_, n)| n.parse().ok())
+            .filter(|n| [2, 3, 5, 10].contains(n))
     }
     fn main_metrics(&self, c: &mut Canvas) {
         let g = grade(&self.data);
@@ -854,17 +874,26 @@ impl App {
                 c.button(
                     24,
                     512,
-                    278,
+                    280,
                     42,
                     "Проверить сейчас",
                     if busy { "" } else { "check" },
                     1,
                 );
                 if busy {
-                    c.button(314, 512, 284, 42, "Отменить", "cancel", 0)
+                    c.button(316, 512, 280, 42, "Отменить", "cancel", 0)
                 } else {
-                    c.button(314, 512, 228, 42, "Подобрать профиль", "scan", 0);
-                    c.button(554, 512, 44, 42, "", "history", 0);
+                    c.button(316, 512, 176, 42, "Подобрать профиль", "scan", 0);
+                    c.button(504, 512, 40, 42, "", "connected", 0);
+                    // Wi-Fi arcs in logical pixels, independent of the installed font.
+                    for radius in [10_i32, 16] {
+                        for dx in -(radius * 3 / 4)..=radius * 3 / 4 {
+                            let dy = ((radius * radius - dx * dx) as f64).sqrt().round() as i32;
+                            c.fill(524 + dx, 540 - dy, 1, 2, 245);
+                        }
+                    }
+                    c.fill(522, 538, 4, 4, 245);
+                    c.button(556, 512, 40, 42, "", "history", 0);
                     for i in -12i32..=12 {
                         let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
                         for y in [533 - h, 533 + h] {
@@ -876,9 +905,9 @@ impl App {
                     }
                 }
                 c.button(
-                    610,
+                    608,
                     512,
-                    278,
+                    280,
                     42,
                     "Обновления",
                     if busy { "" } else { "updates" },
@@ -905,10 +934,18 @@ impl App {
                 let (w, h) = Toast.size();
                 c.target(0, 0, w, h, "open");
                 c.icon(16, 6, 25);
-                c.t(48, 9, 175, 15, NAME);
                 c.window_button(397, 2, 34, "dismiss");
                 c.fill(18, 39, 412, 1, 77);
                 self.art_at(c, 300, 42, 132);
+                if let Some([title, line, hint]) = &self.notice {
+                    c.t(48, 9, 325, 15, "happy zapret  /  мониторинг");
+                    c.text(18, 62, 275, 18, title, 255, false, true, 0);
+                    c.text(18, 101, 275, 16, line, 233, true, false, 0);
+                    c.fill(18, 165, 412, 1, 77);
+                    c.text(18, 177, 412, 15, hint, 255, false, true, 0);
+                    return;
+                }
+                c.t(48, 9, 175, 15, NAME);
                 self.toast_metrics(c);
             }
             Setup => {
@@ -1054,7 +1091,7 @@ impl App {
                 c.button(
                     24,
                     346,
-                    612,
+                    645,
                     48,
                     if self.hash.is_empty() {
                         "Вставить SHA-256 из буфера"
@@ -1064,7 +1101,7 @@ impl App {
                     "paste",
                     0,
                 );
-                c.button(648, 346, 240, 48, "Выбрать файл…", "local", 0);
+                c.button(681, 346, 207, 48, "Выбрать файл…", "local", 0);
                 c.label(
                     24,
                     413,
@@ -1084,7 +1121,7 @@ impl App {
                         self.version, self.tg_version
                     ),
                 );
-                c.button(462, 505, 426, 42, "Проверить компоненты", "latest", 0)
+                c.button(462, 502, 426, 48, "Проверить компоненты", "latest", 0)
             }
             Folders => {
                 c.t(26, 17, 460, 17, "ZAPRET   /   ВЫБОР ПАПКИ");
@@ -1216,7 +1253,9 @@ impl App {
                             y + 6,
                             200,
                             15,
-                            if self.pool.contains(a) {
+                            if self.not_started.contains(a) {
+                                "не запущен"
+                            } else if self.pool.contains(a) {
                                 if self.pool.skipped(a) {
                                     "пропущен"
                                 } else {
@@ -1296,6 +1335,7 @@ include!("actions.rs");
 include!("views.rs");
 include!("appearance.rs");
 include!("menu.rs");
+include!("watch_ui.rs");
 fn tray() -> HWND {
     unsafe { FindWindowW(w("HappyZapret.Idle").as_ptr(), null()) }
 }
@@ -1401,6 +1441,8 @@ pub fn run(mode: &str) -> Result<()> {
                             h,
                             SIGNAL,
                             match mode {
+                                "/monitor" => 8,
+                                "/accept" => 9,
                                 "/menu" => 6,
                                 "/resume" => 7,
                                 "/traycheck" => 2,
@@ -1430,9 +1472,29 @@ pub fn run(mode: &str) -> Result<()> {
         ensure!(!h.is_null() && !pop.is_null(), "Не удалось создать окно");
         if !setup && tray().is_null() {
             hidden(vault().join("happy-tray.exe")).spawn()?;
+            for _ in 0..50 {
+                if !tray().is_null() {
+                    break;
+                }
+                thread::sleep(ms(20));
+            }
         }
         let mut app = App::new(setup);
-        app.visible = setup || !matches!(mode, "/startup" | "/traycheck" | "/menu" | "/resume");
+        if !setup && !configure_watch(app.search) && app.search.enabled {
+            app.search.enabled = false;
+            app.search.save()?;
+            app.inform(
+                "мониторинг отключён",
+                "не удалось занять клавиши",
+                "освободите ctrl + alt + L или выберите автозамену",
+                6000,
+            );
+        }
+        app.visible = setup
+            || !matches!(
+                mode,
+                "/monitor" | "/accept" | "/startup" | "/traycheck" | "/menu" | "/resume"
+            );
         let mut page = app.page;
         let mut minimized_since = None;
         let mut painted = None;
@@ -1447,6 +1509,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut toast_surface = Surface::default();
         let mut last_toast = None;
         let mut toast_opaque = false;
+        let mut painted_notice = None;
         let mut shown = false;
         let animation_start = Instant::now();
         let mut was_open = false;
@@ -1457,7 +1520,9 @@ pub fn run(mode: &str) -> Result<()> {
             app.progress = 0;
         }
         if !setup && start.is_none() {
-            if mode == "/menu" || mode == "/resume" {
+            if matches!(mode, "/monitor" | "/accept") {
+                app.background(mode == "/accept");
+            } else if mode == "/menu" || mode == "/resume" {
                 PostMessageW(h, SIGNAL, if mode == "/menu" { 6 } else { 7 }, 0);
             } else if mode == "/updated" {
                 app.status = format!("happy zapret обновлён до v{VERSION}");
@@ -1489,13 +1554,17 @@ pub fn run(mode: &str) -> Result<()> {
                         } else {
                             start = None;
                             if pause_state() == 0 {
-                                app.launch_with_proxy("check", app.tg_start)
+                                app.launch_with_proxy("startup", app.tg_start)
                             } else {
                                 app.toast = false;
                             }
                         }
                     }
                     app.poll();
+                    if app.accept_queued && app.work.is_none() {
+                        app.accept_queued = false;
+                        app.background(true);
+                    }
                     if resume_requested && app.work.is_none() {
                         resume_requested = false;
                         app.launch("resume");
@@ -1601,7 +1670,11 @@ pub fn run(mode: &str) -> Result<()> {
                     id = "paste".into()
                 }
                 SIGNAL => {
-                    if msg.wParam == 6 {
+                    if matches!(msg.wParam, 8 | 9) {
+                        if start.is_none() {
+                            app.background(msg.wParam == 9);
+                        }
+                    } else if msg.wParam == 6 {
                         id = app.menu(h)?;
                     } else if msg.wParam == 7 && app.work.is_some() {
                         resume_requested = true;
@@ -1632,7 +1705,7 @@ pub fn run(mode: &str) -> Result<()> {
             if !id.is_empty() {
                 if matches!(
                     id.as_str(),
-                    "check" | "scan" | "quick" | "restart" | "resume" | "proxyrestart"
+                    "check" | "scan" | "connected" | "quick" | "restart" | "resume" | "proxyrestart"
                 ) || id.starts_with("pause")
                     || profile_id(&id)
                 {
@@ -1782,8 +1855,13 @@ pub fn run(mode: &str) -> Result<()> {
                 let surface = toast_surface.target(pop, blur, fade);
                 let key = (app.report_id, app.revision, app.progress, app.work.is_some(),
                     app.fresh_measurement, app.proxy_fresh, app.alpha(), app.look.art, app.look.motion);
-                if fade == 255 && toast_opaque && msg.message == WM_TIMER && last_toast.is_some() {
-                    if last_toast != Some(key) {
+                // Monitoring notifications have a different layout. Only their animation
+                // can be updated in place while the same message is on screen.
+                let notice = app.notice.as_ref().map(|_| app.revision);
+                if fade == 255 && toast_opaque && msg.message == WM_TIMER
+                    && last_toast.is_some() && painted_notice == notice
+                {
+                    if notice.is_none() && last_toast != Some(key) {
                         app.refresh_report(mini, Toast, false, |c, area| {
                             c.show_art(surface, app.alpha(), area);
                         });
@@ -1796,6 +1874,7 @@ pub fn run(mode: &str) -> Result<()> {
                     app.render(mini, Toast);
                     mini.show(surface, app.alpha(), fade);
                 }
+                painted_notice = notice;
                 toast_opaque = fade == 255;
                 last_toast = Some(key);
                 if IsWindowVisible(pop) == 0 {
@@ -1939,7 +2018,7 @@ fn previews() {
             a.look.art = 1;
         }
         if page == Main {
-            a.release = Some("v2.4".into());
+            a.release = Some("v2.6.0".into());
             a.render(&mut c, page);
             c.snap("notice");
             assert_eq!(c.hits.iter().filter(|x| x.1 == "self").count(), 1);
@@ -2022,12 +2101,35 @@ fn no_auto_update_when_disabled_or_hidden() {
 }
 
 #[test]
+fn failed_scan_restores_only_verified_measurements() {
+    let mut a = App::new(true);
+    a.profile.alt = "general (ALT7)".into();
+    a.apply("60\nподбор\nALT2|2|50,55|40,60|18,20\n12:40");
+    let result = a.finished_result(Ok(()), "-1\nошибка запуска\n\n12:41");
+    assert_eq!(result.unwrap_err().to_string(), "ошибка запуска");
+    a.restore_measurement([
+        "100\nготово\nALT2|1|10|20|30\n12:30".into(),
+        "50\nподбор\nALT7|1|12|23|34\n12:20".into(),
+        "100\nготово\nALT7|3|10,20|50|40\n12:10".into(),
+        "100\nготово\nALT7|1|25|32|54\n12:00".into(),
+    ]);
+    assert_eq!((&*a.alt, &*a.when, &*a.status), ("ALT7","12:00","ошибка запуска"));
+    assert_eq!(a.data[0], [25]);
+    assert_eq!(a.progress, -1);
+    a.restore_measurement(std::iter::empty());
+    assert!(a.when.is_empty() && a.data[0].is_empty());
+}
+
+#[test]
 fn eye_history() {
     let mut a = App::new(true);
     let mut c = Canvas::new(912, 608);
     a.setup = false;
     a.render(&mut c, Main);
-    assert!(c.hits.iter().any(|(_, id)| id == "history"));
+    for (x, id) in [(24, "check"), (316, "scan"), (504, "connected"), (556, "history"), (608, "updates")] {
+        assert!(c.hits.iter().any(|(r, name)| name == id && r.left == x && r.top == 512));
+    }
+    c.snap("connected");
     a.act(null_mut(), "history").unwrap();
     assert!(a.page == Table && a.work.is_none() && !a.toast);
     let names = [
@@ -2069,6 +2171,13 @@ fn eye_history() {
     );
     assert!(a.history_stamp.contains("23.12 20:31:40"));
     assert_eq!(a.rows.iter().filter(|(_, s)| !s[0].is_empty()).count(), 2);
+    a.populate_history(&names, "ALT\nEXP\nFAKE TLS AUTO ALT4", "25.12 03:15:15".into());
+    assert_eq!(a.not_started.len(), 3);
+    assert!(a.rows.iter().all(|(_, s)| s[0].is_empty()));
+    assert!(a.history_stamp.contains("не запущено 3"));
+    a.populate_history(&names, "ALT\nEXP|3|22,20,21|19,22,17|42,36,39", "25.12 03:16:00".into());
+    assert_eq!(a.not_started, ["ALT"]);
+    assert_eq!(a.rows.iter().filter(|(_, s)| !s[0].is_empty()).count(), 1);
     let all: Vec<_> = (1..=24).map(|i| format!("general (ALT{i})")).collect();
     a.populate_history(&all, "", String::new());
     a.act(null_mut(), "nextrows").unwrap();
@@ -2727,6 +2836,41 @@ fn progress_regions_match_full_frames() {
                     panic!("width {w} {scale}x at {x},{y}: {v} != {e} for {msg}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn search_button_widths() {
+    let mut a = App::new(true);
+    a.look = Look::default();
+    a.search.width = 1;
+    let (w, h) = Settings.size();
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut c = Canvas::scaled(w, h, scale);
+        for n in [1, 2, 4] {
+            assert_eq!(a.search.width, n);
+            a.render(&mut c, Settings);
+            assert_eq!(c.hits.iter().filter(|(_, name)| name == "width").count(), 1);
+            for (id, x, y, w) in [
+                ("art0", 24, 360, 207), ("motion", 24, 408, 426),
+                ("auto_update", 24, 456, 426), ("tg_start", 462, 456, 426),
+                ("width", 24, 504, 207), ("watch-toggle", 243, 504, 207),
+                ("swap-mode", 462, 504, 426), ("defaults", 24, 552, 207),
+                ("close", 681, 552, 207), ("sample", 462, 263, 426),
+            ] {
+                let px = |v: i32| (v as f64 * scale).round() as i32;
+                assert!(c.hits.iter().any(|(r, key)| key == id &&
+                    (r.left, r.top, r.right, r.bottom) == (px(x), px(y), px(x+w), px(y+36))
+                ), "{id} at {scale}");
+            }
+            if scale == 1.25 && n == 2 {
+                c.snap("settings125");
+            }
+            if scale == 1. && n == 4 {
+                c.snap("settings4");
+            }
+            a.search.cycle();
         }
     }
 }

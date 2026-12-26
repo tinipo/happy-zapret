@@ -1,5 +1,27 @@
 use super::*;
 use reqwest::blocking::Client;
+use std::sync::atomic::{AtomicBool, Ordering};
+struct Probe<'a>(&'a Client, Option<&'a route::Route>);
+impl Probe<'_> {
+    fn send(
+        &self,
+        url: &str,
+        head: bool,
+        timeout: u64,
+        prefix: Option<usize>,
+    ) -> Result<reqwest::blocking::Response> {
+        if let Some(r) = self.1 {
+            return r.send(url, head, timeout, prefix);
+        }
+        Ok(if head {
+            self.0.head(url)
+        } else {
+            self.0.get(url)
+        }
+        .timeout(ms(timeout))
+        .send()?)
+    }
+}
 use std::io::Read;
 pub type Series = [Vec<i32>; 12];
 pub fn med(v: &[i32]) -> i32 {
@@ -112,14 +134,14 @@ fn client() -> Result<Client> {
 fn probe(url: &str, status: u16, marker: &str) -> i32 {
     (|| -> Result<i32> {
         let cl = client()?;
-        Ok(request(&cl, url, status, marker, 5500))
+        Ok(request(&Probe(&cl, None), url, status, marker, 5500))
     })()
     .unwrap_or(-1)
 }
-fn request(cl: &Client, url: &str, status: u16, marker: &str, timeout: u64) -> i32 {
+fn request(cl: &Probe, url: &str, status: u16, marker: &str, timeout: u64) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let mut r = cl.get(url).timeout(ms(timeout)).send()?;
+        let mut r = cl.send(url, false, timeout, (marker == "jpeg").then_some(2))?;
         ensure!(r.status() == status);
         if marker == "jpeg" {
             let mut b = [0; 2];
@@ -140,16 +162,18 @@ pub fn online() -> bool {
     ) >= 0
         || probe("https://www.google.com/generate_204", 204, "") >= 0
 }
-fn cloud(cl: &Client) -> i32 {
+fn cloud(cl: &Probe) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let r = cl
-            .get(format!(
+        let r = cl.send(
+            &format!(
                 "https://speed.cloudflare.com/__down?bytes=0&test={}",
                 stamp()
-            ))
-            .timeout(ms(3000))
-            .send()?;
+            ),
+            false,
+            3000,
+            None,
+        )?;
         let n = t.elapsed().as_millis();
         ensure!(r.status() == 200 && r.headers().contains_key("cf-ray") && r.bytes()?.is_empty());
         Ok(n.max(1) as i32)
@@ -215,15 +239,16 @@ pub fn score(s: &Series) -> i32 {
     }
     base + penalty
 }
-fn extra(cl: &Client, i: usize) -> i32 {
+fn extra(cl: &Probe, i: usize) -> i32 {
     (|| -> Result<i32> {
         let t = Instant::now();
-        let q = if i == 0 || i == 1 || i == 7 {
-            cl.get(EXTRA[i])
-        } else {
-            cl.head(EXTRA[i])
+        let prefix = match i {
+            0 => Some(16),
+            1 => Some(8),
+            7 => Some(3),
+            _ => None,
         };
-        let mut r = q.timeout(ms(3000)).send()?;
+        let mut r = cl.send(EXTRA[i], prefix.is_none(), 3000, prefix)?;
         let code = r.status().as_u16();
         match i {
             0 => {
@@ -265,8 +290,40 @@ pub fn retry_budget(history: &[i32]) -> u64 {
         (med(history) as u64 * 4).clamp(2500, 5500)
     }
 }
-fn rejected(lanes: &[Vec<i32>; 4]) -> bool {
-    lanes.iter().all(|v| v.as_slice().starts_with(&[-1, -1]))
+// Only the mandatory YouTube endpoints and Discord can reject a profile.
+// Each lane owns its own failure history. Never wait for another lane to vote:
+// even on cancellation, the receiver can drain the channel and exit.
+fn sample_lane(
+    n: usize,
+    lane: usize,
+    retry: u64,
+    early: &AtomicBool,
+    tx: std::sync::mpsc::Sender<(usize, i32)>,
+    online: impl Fn() -> bool,
+    mut probe: impl FnMut(u64) -> i32,
+) {
+    let mandatory_scan = n == 3 && lane < 3;
+    let mut first_failed = false;
+    for j in 0..n {
+        if cancelled().is_err() || (j == 2 && early.load(Ordering::Relaxed)) {
+            break;
+        }
+        let retrying = mandatory_scan && j == 1 && first_failed;
+        let value = probe(if retrying { retry } else { 5500 });
+        if j == 0 {
+            first_failed = value < 0;
+        }
+        let reject = retrying && value < 0 && online();
+        if reject {
+            early.store(true, Ordering::Relaxed);
+        }
+        if tx.send((lane, value)).is_err() || reject {
+            break;
+        }
+        if j + 1 < n {
+            thread::sleep(ms(if lane == 3 { 125 } else { 25 }))
+        }
+    }
 }
 
 pub fn measure_with_retry(
@@ -276,6 +333,21 @@ pub fn measure_with_retry(
     step: i32,
     retry: u64,
 ) -> Result<Series> {
+    routed(name, n, base, step, retry, None)
+}
+pub fn routed(
+    name: &str,
+    n: usize,
+    base: i32,
+    step: i32,
+    retry: u64,
+    route: Option<&route::Route>,
+) -> Result<Series> {
+    let report = |p: i32, m: &str, r: &str| {
+        if base >= 0 {
+            super::report(p, m, r)
+        }
+    };
     let mut s = Series::default();
     let cold = Client::builder()
         .no_proxy()
@@ -285,9 +357,16 @@ pub fn measure_with_retry(
         .timeout(ms(5500))
         .build()?;
     let cf = client()?;
+    let cold = Probe(&cold, route);
+    let cf = Probe(&cf, route);
     report(base, &format!("{} · проверка сервисов", short(name)), "");
-    let count = if n == 5 { 2 } else { EXTRA.len() };
-    // Keep each host's samples sequential. Independent hosts no longer wait for the slowest one.
+    let count = match n {
+        1 => 0,
+        5 => 2,
+        _ => EXTRA.len(),
+    };
+    // Fast lanes may already have a third sample. Only complete rounds are recorded.
+    let early = AtomicBool::new(false);
     thread::scope(|scope| -> Result<()> {
         let mut extras = vec![];
         for i in 0..count {
@@ -295,10 +374,8 @@ pub fn measure_with_retry(
             extras.push(scope.spawn(move || extra(c, i)))
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut gates = Vec::new();
         for lane in 0..4 {
-            let (gate, decision) = std::sync::mpsc::channel();
-            gates.push(gate);
+            let early = &early;
             let tx = tx.clone();
             let cl = &cold;
             let cf = &cf;
@@ -306,17 +383,14 @@ pub fn measure_with_retry(
                 if lane == 3 {
                     cloud(cf);
                 }
-                let mut failed = true;
-                for j in 0..n {
-                    if cancelled().is_err() {
-                        break;
-                    }
-                    let timeout = if n == 3 && j == 1 && failed && lane < 3 {
-                        retry
-                    } else {
-                        5500
-                    };
-                    let value = match lane {
+                sample_lane(
+                    n,
+                    lane,
+                    retry,
+                    early,
+                    tx,
+                    network_available,
+                    |timeout| match lane {
                         0 => request(cl, "https://www.youtube.com/generate_204", 204, "", timeout),
                         1 => request(
                             cl,
@@ -333,46 +407,16 @@ pub fn measure_with_retry(
                             timeout,
                         ),
                         _ => cloud(cf),
-                    };
-                    failed &= value < 0;
-                    let wait = n == 3 && retry < 5500 && j == 1 && failed;
-                    if tx.send((lane, value)).is_err() {
-                        break;
-                    }
-                    // Release on cancellation even if another lane exited before sample two.
-                    if wait {
-                        let deadline = Instant::now() + ms(15000);
-                        loop {
-                            match decision.recv_timeout(ms(50)) {
-                                Ok(true) => break,
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                                    if cancelled().is_ok() && Instant::now() < deadline =>
-                                {
-                                    continue
-                                }
-                                _ => return,
-                            }
-                        }
-                    }
-                    if j + 1 < n {
-                        thread::sleep(ms(if lane == 3 { 125 } else { 25 }))
-                    }
-                }
+                    },
+                );
             });
         }
         drop(tx);
         let mut lanes: [Vec<i32>; 4] = Default::default();
-        let mut early = false;
         for (i, value) in rx {
             lanes[i].push(value.max(-1));
             let j = s[0].len();
             if lanes.iter().all(|v| v.len() > j) {
-                if n == 3 && retry < 5500 && j == 1 {
-                    early = rejected(&lanes) && network_available();
-                    for gate in &gates {
-                        let _ = gate.send(!early);
-                    }
-                }
                 let (a, b) = (lanes[0][j], lanes[1][j]);
                 s[0].push(if a < 0 || b < 0 { -1 } else { a.max(b) });
                 s[1].push(lanes[2][j]);
@@ -388,7 +432,7 @@ pub fn measure_with_retry(
                             "Проверка"
                         },
                         j + 1,
-                        if early { 2 } else { n }
+                        if early.load(Ordering::Relaxed) { 2 } else { n }
                     ),
                     &row(name, &s),
                 );
@@ -396,7 +440,7 @@ pub fn measure_with_retry(
         }
         cancelled()?;
         ensure!(
-            s[0].len() == n || (early && s[0].len() == 2),
+            s[0].len() == if early.load(Ordering::Relaxed) { 2 } else { n },
             "Неполный замер"
         );
         for (i, t) in extras.into_iter().enumerate() {
@@ -419,6 +463,9 @@ pub fn measure_with_retry(
         ),
         &row(name, &s),
     );
+    if let Some(r) = route {
+        r.valid()?;
+    }
     Ok(s)
 }
 #[test]
@@ -504,13 +551,73 @@ fn adaptive_limits() {
     assert_eq!(retry_budget(&[500, 600, 700]), 2500);
     assert_eq!(retry_budget(&[1000, 800, 4000]), 4000);
     assert_eq!(retry_budget(&[2000, 3000, 4000]), 5500);
-    let mut lanes = [vec![-1, -1], vec![-1, -1], vec![-1, -1], vec![-1, -1]];
-    assert!(rejected(&lanes));
-    for i in 0..4 {
-        lanes[i][1] = 100;
-        assert!(!rejected(&lanes));
-        lanes[i][1] = -1;
+}
+
+#[test]
+fn mandatory_lane_rejection() {
+    let run = |n, lane, retry, online, values: &[i32]| {
+        let early = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut timeouts = vec![];
+        sample_lane(
+            n,
+            lane,
+            retry,
+            &early,
+            tx,
+            || online,
+            |timeout| {
+                let value = values[timeouts.len()];
+                timeouts.push(timeout);
+                value
+            },
+        );
+        assert_eq!(rx.iter().count(), timeouts.len());
+        assert_eq!(early.load(Ordering::Relaxed), timeouts.len() < n);
+        timeouts
+    };
+    for lane in 0..3 {
+        for retry in [2500, 5500] {
+            assert_eq!(run(3, lane, retry, true, &[-1, -1]), [5500, retry]);
+        }
     }
+    assert_eq!(run(3, 0, 2500, true, &[-1, 120, 110]), [5500, 2500, 5500]);
+    assert_eq!(run(3, 1, 2500, true, &[120, -1, 110]), [5500; 3]);
+    assert_eq!(run(3, 2, 2500, false, &[-1; 3]), [5500, 2500, 5500]);
+    assert_eq!(run(3, 3, 2500, true, &[-1; 3]), [5500; 3]);
+    for n in [1, 5, 10] {
+        assert_eq!(run(n, 2, 2500, true, &[-1; 10]), vec![5500; n]);
+    }
+}
+
+#[test]
+fn early_stop_keeps_two_complete_rounds() {
+    let early = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A fast endpoint completes three probes before another fails twice.
+    for lane in 0..4 {
+        sample_lane(
+            3,
+            lane,
+            2500,
+            &early,
+            tx.clone(),
+            || true,
+            |_| {
+                if lane == 1 {
+                    -1
+                } else {
+                    120
+                }
+            },
+        );
+    }
+    drop(tx);
+    let mut counts = [0; 4];
+    for (lane, _) in rx {
+        counts[lane] += 1;
+    }
+    assert_eq!(counts, [3, 2, 2, 2]);
 }
 
 #[test]

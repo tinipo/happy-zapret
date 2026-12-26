@@ -79,7 +79,8 @@ impl App {
         if self.work.is_some() {
             return;
         }
-        self.timer = CheckTimer::Idle;
+        self.notice=None;
+        self.timer=CheckTimer::Idle;
         self.fresh_measurement = false;
         self.proxy_fresh = !proxy_enabled;
         if !proxy_enabled { self.tg_status="автозапуск выключен".into(); }
@@ -112,8 +113,8 @@ impl App {
             self.until = Some(Instant::now() + ms(2000));
             return;
         }
-        if matches!(job, "check" | "scan" | "quick") || profile_id(job) {
-            self.timer = CheckTimer::Running(Instant::now());
+        if matches!(job,"startup"|"check"|"scan"|"connected") || profile_id(job) {
+            self.timer=CheckTimer::Running(Instant::now());
         }
         self.job = job.into();
 
@@ -168,13 +169,72 @@ impl App {
                         }
                         Ok(())
                     } else {
-                        dispatch(&job)
+                        dispatch(match job.as_str() {
+                            "check" => "current",
+                            "startup" => "check",
+                            other => other,
+                        })
                     }
                 })();
                 if let Some(proxy)=proxy{let _=proxy.join();}
                 res
             }
         }));
+    }
+    fn finished_result(&mut self, result: Result<()>, terminal: &str) -> Result<()> {
+        // The last report can arrive between the first poll and join, including
+        // when dispatch itself returns an error.
+        if !terminal.is_empty() {
+            self.apply(terminal);
+        }
+        result?;
+        ensure!(self.progress >= 0, "{}", self.status);
+        Ok(())
+    }
+    fn restore_measurement(&mut self, reports: impl IntoIterator<Item = String>) {
+        // A live scan can leave the last candidate's numbers on screen. Only a
+        // completed measurement of the actual profile can replace that preview.
+        self.alt = short(&self.profile.alt).into();
+        self.data = Default::default();
+        self.when.clear();
+        self.fresh_measurement = false;
+        self.report_id = self.report_id.wrapping_add(1);
+        self.reveal = Instant::now();
+        for report in reports {
+            let mut lines = report.lines();
+            if lines.next() != Some("100") {
+                continue;
+            }
+            let Some(row) = lines.nth(1) else { continue };
+            let Some(when) = lines.next().filter(|s| !s.is_empty()) else { continue };
+            let mut fields = row.split('|');
+            if fields.next() != Some(self.alt.as_str()) {
+                continue;
+            }
+            let count = fields.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let data = parse(row);
+            if (1..=10).contains(&count) && data[..3].iter().all(|v| v.len() == count) {
+                self.data = data;
+                self.when = when.into();
+                break;
+            }
+        }
+    }
+    fn recover_after_error(&mut self) {
+        if self.setup || matches!(self.job.as_str(), "self" | "proxyrestart" | "clear_pool") {
+            return;
+        }
+        let verified = Profile::load().is_ok_and(|mut p| {
+            let running = active(&p.root).ok().flatten();
+            let verified = running.is_some()
+                && p.detect().is_ok()
+                && active(&p.root).ok().flatten() == running;
+            self.profile = p;
+            self.version = version(&self.profile.root);
+            verified
+        });
+        let files = [home().join("rust-result.txt"), vault().join("result.txt")];
+        self.restore_measurement(files.into_iter().filter(|_| verified).map(read));
     }
     fn poll(&mut self) {
         self.tick = self.tick.wrapping_add(1);
@@ -223,7 +283,9 @@ impl App {
                 self.launch("self");
             }
         }
-        if self.work.is_some() {
+        if matches!(self.job.as_str(),"watch"|"accept"){
+            self.poll_watch()
+        }else if self.work.is_some() {
             let s = std::mem::take(&mut *STATUS.lock().unwrap());
             if !s.is_empty() {
                 self.apply(&s)
@@ -236,30 +298,30 @@ impl App {
             }
             if self.work.as_ref().unwrap().is_finished() {
                 self.timer.stop();
-                match self
+                let result = self
                     .work
                     .take()
                     .unwrap()
                     .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка фоновой операции")))
-                {
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка фоновой операции")));
+                let terminal = std::mem::take(&mut *STATUS.lock().unwrap());
+                match self.finished_result(result, &terminal) {
                     Err(e) => {
                         self.progress = -1;
                         self.status = format!("{e:#}");
+                        self.recover_after_error();
                         if self.job == "self" {
                             self.release = None;
                         }
                         log(home().join("watch.log"), &self.status)
                     }
                     Ok(()) => {
-                        let s = std::mem::take(&mut *STATUS.lock().unwrap());
-                        if !s.is_empty() {
-                            self.apply(&s)
-                        }
                         if let Ok(p) = Profile::load() {
                             self.profile = p;
                             self.version = version(&self.profile.root);
-                            self.alt = short(&self.profile.alt).into()
+                            if self.alt != short(&self.profile.alt) {
+                                self.restore_measurement(std::iter::empty());
+                            }
                         }
                         if self.job == "proxyrestart" {
                             self.tg_status = read(home().join("telegram-status.txt"));
@@ -276,6 +338,7 @@ impl App {
         }
         if self.until.is_some_and(|x| Instant::now() >= x) {
             self.toast = false;
+            self.notice=None;
             self.until = None
         }
     }
@@ -315,6 +378,7 @@ impl App {
                     | "cancel"
                     | "min"
                     | "glass"
+                    | "watch-toggle"
                     | "settings"
                     | "close"
                     | "root"
@@ -325,6 +389,19 @@ impl App {
             return Ok(false);
         }
         match id {
+            "width"|"watch-toggle"|"swap-mode"=>{
+                let mut next=self.search;
+                match id {
+                    "width"=>next.cycle(),
+                    "watch-toggle"=>next.enabled=!next.enabled,
+                    _=>next.auto=!next.auto,
+                }
+                ensure!(configure_watch(next),"ctrl + alt + L занято или трей недоступен");
+                if let Err(e)=next.save(){configure_watch(self.search);return Err(e)}
+                self.search=next;
+                if next.enabled && active(&self.profile.root).ok().flatten().is_some_and(|pid|!isolate::managed(pid)){self.inform("нужен перезапуск zapret","для изоляции профилей","трей → перезапустить zapret · когда будет удобно",8000);}
+                if !next.enabled && self.job=="watch" {atomic(home().join("cancel"),"1")?;}
+            }
             "quick" => {
                 if ask("Проверить текущий профиль и до двух кандидатов? Связь может прерваться.")
                 {
@@ -360,6 +437,7 @@ impl App {
                 ShowWindow(h, SW_MINIMIZE);
             },
             "open" => {
+                self.notice=None;
                 self.visible = true;
                 self.toast = false;
                 unsafe {
@@ -367,7 +445,7 @@ impl App {
                     SetForegroundWindow(h);
                 }
             }
-            "dismiss" => self.toast = false,
+            "dismiss" => {self.toast=false;self.notice=None},
             "later" => self.release = None,
             "settings" | "sample" | "bg0" | "bg1" | "bg2" | "defaults" | "opacity+"
             | "opacity-" | "blur-" | "blur+" | "motion" | "compact" | "expand" | "art0" | "art1" | "art2"
@@ -472,10 +550,16 @@ impl App {
                 self.page = Main;
                 self.launch(id)
             }
+            "connected" => {
+                if ask("подобрать профиль с сохранением подключения? текущий профиль останется активным до конца поиска. при смене победителя возможен короткий перерыв.") {
+                    self.launch(id)
+                }
+            }
             "scan" => {
                 let mut list = profiles(&self.profile.root);
-                Pool::load(&list).filter(&mut list);
+                Pool::load(&list).select(&mut list, id);
                 let count = list.len();
+                ensure!(count > 0, "нет доступных профилей");
                 if ask(&format!("Проверить профили ({count}) и сравнить тройку лучших по 10 сериям? Связь может прерываться.")){self.launch(id)}
             }
             "clear_pool" => self.launch(id),
