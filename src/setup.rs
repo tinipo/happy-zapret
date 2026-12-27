@@ -375,6 +375,11 @@ fn running_task(name: &str) -> Result<IRegisteredTask> {
             .GetTask(&BSTR::from(name))?)
     }
 }
+#[cfg(feature = "terminal")]
+#[path = "restore_legacy.rs"]
+mod restore_legacy;
+#[cfg(feature = "terminal")]
+pub(crate) use restore_legacy::dispatch_search;
 pub fn dispatch(job: &str) -> Result<()> {
     cancelled()?;
     let p = vault().join("result.txt");

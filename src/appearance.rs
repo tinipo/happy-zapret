@@ -1,3 +1,18 @@
+const GLASS_FILE: &str = "glass.txt";
+const LOOK_FILE: &str = "appearance.txt";
+
+// R1–R6 stored preferences separately. Preserve the most recent choice on
+// upgrade, then continue writing to the normal settings files.
+fn look_path(dir: &Path, name: &str, preview: &str) -> P {
+    let stable = dir.join(name);
+    let candidate = dir.join(preview);
+    let modified = |file: &Path| fs::metadata(file).and_then(|m| m.modified()).ok();
+    if cfg!(feature = "terminal") && modified(&candidate) > modified(&stable) {
+        candidate
+    } else {
+        stable
+    }
+}
 #[derive(Clone, Copy)]
 struct Look {
     opacity: u32,
@@ -5,6 +20,7 @@ struct Look {
     art: usize,
     compact: bool,
     motion: bool,
+    animate_art: bool,
 }
 impl Default for Look {
     fn default() -> Self {
@@ -14,12 +30,13 @@ impl Default for Look {
             art: 1,
             compact: false,
             motion: true,
+            animate_art: true,
         }
     }
 }
 impl Look {
     fn load(glass:usize) -> Self {
-        Self::from_saved(&read(home().join("appearance.txt")),glass)
+        Self::from_saved(&read(look_path(&home(), LOOK_FILE, "preview-look.txt")),glass)
     }
     // The old five-field file could say "blur" and "off" simultaneously.
     // Mark new saves so an explicit 0% on the slider survives restarts.
@@ -47,19 +64,27 @@ impl Look {
                 art: art.min(3) as usize,
                 compact: compact == 1,
                 motion: motion == 1,
+                // Older files used a single switch. Keep their visible state until either toggle changes.
+                animate_art: text.split_whitespace().find_map(|s| match s {
+                    "play" => Some(true),
+                    "still" => Some(false),
+                    _ => None,
+                }).unwrap_or(motion == 1),
             }
         } else {
             Self::default()
         }
     }
+    fn encode(self) -> String {
+        let mut text = format!("{} {} {} {} {} v2", self.opacity, self.blur,
+            self.art, self.compact as u8, self.motion as u8);
+        if self.animate_art != self.motion {
+            text.push_str(if self.animate_art { " play" } else { " still" });
+        }
+        text
+    }
     fn save(self) -> Result<()> {
-        atomic(
-            home().join("appearance.txt"),
-            format!(
-                "{} {} {} {} {} v2",
-                self.opacity, self.blur, self.art, self.compact as u8, self.motion as u8
-            ),
-        )
+        atomic(home().join(LOOK_FILE), self.encode())
     }
 }
 impl App {
@@ -88,7 +113,7 @@ impl App {
                 x,
                 y,
                 width,
-                if self.look.motion { self.art_time } else { 0.0 },
+                if self.look.animate_art { self.art_time } else { 0.0 },
             ),
             _ => {}
         }
@@ -184,9 +209,10 @@ impl App {
             cell(i as i32, 0, 1, text, id, if self.look.art == i { 1 } else { 0 });
         }
         let toggle = |on: bool, label: &str| format!("[{}]  {label}", if on { "×" } else { " " });
-        cell(0, 1, 2, &toggle(self.look.motion, "плавные эффекты"), "motion", 0);
+        cell(0, 1, 1, &toggle(self.look.motion, "эффекты интерфейса"), "motion", 0);
+        cell(1, 1, 1, &toggle(self.look.animate_art, "анимация"), "art-motion", 0);
         cell(2, 1, 2, &toggle(self.look.compact, "компактное окно"), "compact", 0);
-        cell(0, 2, 2, &toggle(self.auto_update, "автообновление при открытии окна"), "auto_update", 0);
+        cell(0, 2, 2, &toggle(self.auto_update, "автообновление при запуске"), "auto_update", 0);
         cell(2, 2, 2, &toggle(self.tg_start, "tgwsproxy при входе в windows"), "tg_start", 0);
         let suffix = if self.search.width == 1 { "профиль" } else { "профиля" };
         cell(0, 3, 1, &format!("поиск · {} {suffix}", self.search.width), "width", 0);
@@ -263,13 +289,14 @@ impl App {
                     id[2..].parse()?
                 };
                 if self.glass == 0 && self.look.blur == 0 { self.look.blur = 75; }
-                atomic(home().join("glass.txt"), self.glass.to_string())?;
+                atomic(home().join(GLASS_FILE), self.glass.to_string())?;
             }
             "opacity+" => self.look.opacity = ((self.look.opacity / 5 + 1) * 5).min(100),
             "opacity-" => self.look.opacity = ((self.look.opacity - 1) / 5 * 5).max(5),
             "blur-" => self.look.blur = self.look.blur.saturating_sub(5),
             "blur+" => self.look.blur = (self.look.blur+5).min(100),
             "motion" => self.look.motion = !self.look.motion,
+            "art-motion" => self.look.animate_art = !self.look.animate_art,
             "compact" => self.look.compact = !self.look.compact,
             "expand" => {
                 self.look.compact = false;

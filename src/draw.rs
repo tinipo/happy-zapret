@@ -12,7 +12,11 @@ pub struct Canvas {
     scale: f64,
     art_cache: std::cell::RefCell<Option<ArtCache>>,
     fonts: HashMap<(i32, bool, bool), HFONT>,
+    #[cfg(all(feature = "terminal", test))]
+    pub clipped: Vec<(String, i32, i32)>,
     pub hot: String,
+    #[cfg(feature = "terminal")]
+    pub accent: u32,
     pub hits: Vec<(RECT, String)>,
 }
 fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
@@ -22,6 +26,14 @@ fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
         right: x + width,
         bottom: y + height,
     }
+}
+// Prototype colours carry an explicit tag. GDI expects COLORREF (BGR).
+fn ink(n: u32) -> u32 {
+    #[cfg(feature = "terminal")]
+    if n > 255 {
+        return (n & 0x00ff_ffff).swap_bytes() >> 8;
+    }
+    gray(n)
 }
 fn gray(n: u32) -> u32 {
     n * 0x10101
@@ -34,13 +46,25 @@ pub fn area() -> RECT {
     }
 }
 impl Canvas {
+    #[cfg(test)]
     pub fn new(width: i32, height: i32) -> Self {
+        Self::for_window(null_mut(), width, height)
+    }
+    pub(super) fn fit(width: i32, height: i32, dpi: u32, work_width: i32, work_height: i32) -> f64 {
+        (dpi as f64 / 96.)
+            .min((work_height - 8).max(1) as f64 / height as f64)
+            .min(work_width.max(1) as f64 / width as f64)
+    }
+    pub fn for_window(h: HWND, width: i32, height: i32) -> Self {
         unsafe {
-            let a = area();
-            let scale = (windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f64 / 96.)
-                .min((a.bottom - a.top - 8) as f64 / height as f64)
-                .min((a.right - a.left) as f64 / width as f64);
-            Self::scaled(width, height, scale)
+            use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+            let mut mon = MONITORINFO::default();
+            mon.cbSize = size_of::<MONITORINFO>() as u32;
+            let info = !h.is_null() && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mon) != 0;
+            let a = if info { mon.rcWork } else { area() };
+            let dpi = if info { GetDpiForWindow(h) } else { 0 };
+            let dpi = if dpi == 0 { GetDpiForSystem() } else { dpi };
+            Self::scaled(width, height, Self::fit(width, height, dpi, a.right - a.left, a.bottom - a.top))
         }
     }
     pub(super) fn scaled(width: i32, height: i32, scale: f64) -> Self {
@@ -72,7 +96,11 @@ impl Canvas {
                 scale,
                 art_cache: Default::default(),
                 fonts: HashMap::new(),
+                #[cfg(all(feature = "terminal", test))]
+                clipped: vec![],
                 hot: String::new(),
+                #[cfg(feature = "terminal")]
+                accent: 255,
                 hits: vec![],
             }
         }
@@ -82,6 +110,8 @@ impl Canvas {
     }
     pub fn start(&mut self) {
         self.hits.clear();
+        #[cfg(all(feature = "terminal", test))]
+        self.clipped.clear();
         unsafe { std::ptr::write_bytes(self.bits, 0, (self.width * self.height) as usize) }
     }
     pub fn slider(&self, x: i32, limit: u32) -> u32 {
@@ -113,7 +143,7 @@ impl Canvas {
     }
     pub fn fill(&self, x: i32, y: i32, a: i32, b: i32, n: u32) {
         unsafe {
-            let brush = CreateSolidBrush(gray(n));
+            let brush = CreateSolidBrush(ink(n));
             FillRect(self.dc, &self.bounds(x, y, a, b), brush);
             DeleteObject(brush);
         }
@@ -153,14 +183,22 @@ impl Canvas {
                     1,
                     0,
                     0,
-                    5,
+                    if cfg!(feature="terminal"){4}else{5},
                     0,
                     w(if mono { "Consolas" } else { "Segoe UI" }).as_ptr(),
                 )
             });
             let old = SelectObject(self.dc, font);
-            SetTextColor(self.dc, gray(color));
+            SetTextColor(self.dc, ink(color));
             let mut b = w(caption(t));
+            #[cfg(all(feature = "terminal", test))]
+            {
+                let mut extent = SIZE::default();
+                if GetTextExtentPoint32W(self.dc,b.as_ptr(),b.len() as i32 - 1,&mut extent)!=0
+                    && extent.cx > self.z(a) {
+                    self.clipped.push((caption(t), extent.cx, self.z(a)));
+                }
+            }
             DrawTextW(
                 self.dc,
                 b.as_mut_ptr(),
@@ -180,6 +218,11 @@ impl Canvas {
     pub fn button(&mut self, x: i32, y: i32, a: i32, b: i32, t: &str, id: &str, style: i32) {
         self.target(x, y, a, b, id);
         let hot = self.hot == id && !id.is_empty();
+        #[cfg(feature = "terminal")]
+        if self.accent > 255 && style == 2 && !t.is_empty() {
+            self.link_text(x, y, a, b, t, id, 1);
+            return;
+        }
         if style != 2 {
             self.fill(x, y, a, b, if style == 1 { 230 } else { 90 });
             self.fill(
@@ -365,6 +408,13 @@ impl Canvas {
                 let row = &mut bits
                     [(y * self.width + area.left) as usize..(y * self.width + area.right) as usize];
                 for p in row.iter_mut() {
+                    #[cfg(feature = "terminal")]
+                    if self.accent > 255 {
+                        let rgb = *p & 0x00ff_ffff;
+                        let v = (rgb & 255).max((rgb >> 8) & 255).max(rgb >> 16);
+                        *p = rgb | ((alpha + (255 - alpha) * v / 255) << 24);
+                        continue;
+                    }
                     let v = *p & 255;
                     *p = gray(v) | ((alpha + (255 - alpha) * v / 255) << 24);
                 }
@@ -614,6 +664,8 @@ impl Canvas {
 }
 
 include!("starfield.rs");
+#[cfg(feature = "terminal")]
+include!("terminal_draw.rs");
 
 #[test]
 fn art_at_display_scales() {

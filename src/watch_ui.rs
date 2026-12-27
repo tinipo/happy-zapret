@@ -13,6 +13,7 @@ fn configure_watch(cfg: search::Settings) -> bool {
 }
 impl App {
     fn inform(&mut self, title: &str, line: &str, hint: &str, duration: u64) {
+        self.login.notice = false;
         self.notice = Some([title.into(), line.into(), hint.into()]);
         self.toast = true;
         self.until = Some(Instant::now() + ms(duration));
@@ -81,7 +82,9 @@ impl App {
             );
         } else if msg.ends_with(" · замена выполнена") {
             self.apply(s);
-            self.timer = CheckTimer::Idle;
+            if !cfg!(feature = "terminal") {
+                self.timer = CheckTimer::Idle;
+            }
             self.inform(
                 "замена выполнена",
                 &self.alt.clone(),
@@ -89,6 +92,11 @@ impl App {
                 3800,
             );
         } else if s.starts_with("-1\n") {
+            #[cfg(feature = "terminal")]
+            if self.terminal.enabled {
+                self.status = msg.to_owned();
+                self.progress = -1;
+            }
             self.inform("замена не выполнена", "ошибка проверки", msg, 5500);
         } else if self.job == "accept" && msg == "соединение восстановилось"
         {
@@ -112,7 +120,9 @@ impl App {
             return;
         }
         self.apply(sample);
-        self.timer = CheckTimer::Idle;
+        if !cfg!(feature = "terminal") {
+            self.timer = CheckTimer::Idle;
+        }
     }
     fn drain_watch(&mut self) {
         let sample = WATCH_SAMPLE.lock().unwrap().take();
@@ -137,14 +147,20 @@ impl App {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("проверка прервана")));
             self.drain_watch();
             if let Err(e) = result {
-                log(home().join("watch.log"), &e.to_string());
+                let details = format!("{e:#}");
+                log(home().join("watch.log"), &details);
+                #[cfg(feature = "terminal")]
+                if self.terminal.enabled {
+                    self.status = details.clone();
+                    self.progress = -1;
+                }
                 if e.is::<cancel::Cancelled>() {
                     self.status = "Подбор отменён".into();
                 } else if self.search.enabled {
                     self.inform(
                         "замена не выполнена",
                         "ошибка проверки",
-                        &e.to_string(),
+                        &details,
                         5000,
                     )
                 }
@@ -154,6 +170,10 @@ impl App {
                 if self.alt != short(&self.profile.alt) {
                     self.restore_measurement(Self::saved_measurements());
                 }
+            }
+            #[cfg(feature = "terminal")]
+            if self.terminal.enabled {
+                self.refresh_running_state();
             }
             self.job.clear();
             self.revision = self.revision.wrapping_add(1);

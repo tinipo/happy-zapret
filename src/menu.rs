@@ -1,4 +1,4 @@
-fn pause_state() -> usize {
+pub(crate) fn pause_state() -> usize {
     let t = tray();
     if t.is_null() {
         return 0;
@@ -17,7 +17,11 @@ impl App {
     unsafe fn menu(&mut self, h: HWND) -> Result<String> {
         let paused = pause_state();
         let busy = self.work.is_some();
-        let can_run = !busy && paused == 0;
+        #[cfg(feature = "terminal")]
+        let offline = self.terminal.offline;
+        #[cfg(not(feature = "terminal"))]
+        let offline = false;
+        let can_run = !busy && paused == 0 && !offline;
         let mut point = POINT::default();
         GetCursorPos(&mut point);
         let root = CreatePopupMenu();
@@ -34,7 +38,8 @@ impl App {
         let sep = || {
             AppendMenuW(root, MF_SEPARATOR, 0, null());
         };
-        let running = active(&self.profile.root).ok().flatten().is_some();
+        let snapshot = active(&self.profile.root);
+        let running = matches!(snapshot, Ok(Some(_)));
         let proxy = processes(TG).iter().any(|(_, p)| same(p, &tgpath()));
         let _ = self.profile.detect();
         if !busy && short(&self.profile.alt) != self.alt {
@@ -43,7 +48,9 @@ impl App {
             self.when.clear();
         }
         let alt = short(&self.profile.alt);
-        let state = if paused != 0 {
+        let state = if snapshot.is_err() {
+            "состояние неизвестно"
+        } else if paused != 0 {
             "пауза"
         } else if running {
             "работает"
@@ -69,8 +76,20 @@ impl App {
         sep();
         item(root, 1, "Открыть", true);
         item(root, 2, "Проверить соединение", can_run);
+        if busy {
+            item(
+                root,
+                20,
+                "Отменить проверку",
+                matches!(
+                    self.job.as_str(),
+                    "connected" | "scan" | "quick" | "check" | "watch" | "accept"
+                ) || profile_id(&self.job),
+            );
+        }
         item(root, 3, "Быстрый подбор · до 3 профилей", can_run);
         item(root, 4, "Полный подбор…", can_run);
+        item(root, 14, "Подбор с подключением…", can_run);
         let list = CreatePopupMenu();
         for (i, p) in alts.iter().enumerate() {
             let name = short(p);
@@ -94,9 +113,9 @@ impl App {
         );
         sep();
         item(root, 5, "Перезапустить zapret", can_run);
-        item(root, 6, "Перезапустить TGWSProxy", !busy);
+        item(root, 6, "Перезапустить TGWSProxy", !busy && !offline);
         if paused != 0 {
-            item(root, 7, "Возобновить zapret", !busy)
+            item(root, 7, "Возобновить zapret", !busy && !offline)
         } else {
             let durations = CreatePopupMenu();
             for (i, name) in ["5 минут", "15 минут", "30 минут", "До перезагрузки"]
@@ -113,8 +132,61 @@ impl App {
             );
         }
         sep();
+        let search = CreatePopupMenu();
+        let label = if self.search.enabled {
+            "отключить мониторинг"
+        } else {
+            "включить мониторинг"
+        };
+        item(search, 15, label, !offline);
+        item(
+            search,
+            16,
+            if self.search.auto {
+                "замена · автоматически"
+            } else {
+                "замена · вручную"
+            },
+            !busy && !offline,
+        );
+        AppendMenuW(search, MF_SEPARATOR, 0, null());
+        for (i, n) in [1, 2, 4].into_iter().enumerate() {
+            let mark = if n == self.search.width {
+                MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            AppendMenuW(
+                search,
+                mark | if busy { MF_GRAYED } else { 0 },
+                21 + i,
+                w(format!("×{n}")).as_ptr(),
+            );
+        }
+        let watch = if self.search.enabled {
+            if self.search.auto {
+                "авто"
+            } else {
+                "вручную"
+            }
+        } else {
+            "выкл"
+        };
+        AppendMenuW(
+            root,
+            MF_POPUP,
+            search as usize,
+            w(format!(
+                "поиск ×{}   ·   мониторинг {watch}",
+                self.search.width
+            ))
+            .as_ptr(),
+        );
+        item(root, 17, "Результаты профилей", !busy);
+        item(root, 18, "Диагностика", !busy);
+        item(root, 19, "Обновления", !busy);
         item(root, 8, "Настройки", true);
-        item(root, 9, "Выход", !busy);
+        item(root, 9, "Выход", !busy && !offline);
         SetForegroundWindow(h);
         let id = TrackPopupMenu(
             root,
@@ -127,6 +199,19 @@ impl App {
         ) as usize;
         DestroyMenu(root);
         PostMessageW(h, WM_NULL, 0, 0);
+        if matches!(id, 1 | 8 | 17..=19)
+            || (cfg!(feature = "terminal") && matches!(id, 3 | 4 | 14))
+        {
+            self.visible = true;
+            #[cfg(feature = "terminal")]
+            {
+                self.terminal.zoom = false;
+                self.terminal.message = None;
+                self.terminal.pending = None;
+            }
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
         Ok(match id {
             1 => "open",
             2 => "check",
@@ -141,6 +226,16 @@ impl App {
             11 => "pause15",
             12 => "pause30",
             13 => "pause99",
+            14 => "connected",
+            15 => "watch-toggle",
+            16 => "swap-mode",
+            17 => "history",
+            18 => "diag",
+            19 => "updates",
+            20 => "cancel",
+            21 => "threads1",
+            22 => "threads2",
+            23 => "threads4",
             i if i >= 100 && i - 100 < alts.len() => return Ok(short(&alts[i - 100]).to_owned()),
             _ => "",
         }

@@ -43,6 +43,9 @@ impl Art {
                     x += step;
                 }
             }
+            #[cfg(feature = "terminal")]
+            frames.push(crisp_frame(&points, w, h));
+            #[cfg(not(feature = "terminal"))]
             frames.push(resample(&points, w, h));
         }
         assert_eq!(frames.len(), 8);

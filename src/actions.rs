@@ -1,9 +1,13 @@
 static PROXY: Mutex<Option<(String, String)>> = Mutex::new(None);
-fn test_proxy() {
-    if cancelled().is_err() {return}
+fn local_proxy() -> Option<String> {
+    cancelled().ok()?;
     let local = telegram().unwrap_or_else(|e| e.to_string());
-    if cancelled().is_err() {return}
+    cancelled().ok()?;
     let _ = atomic(home().join("telegram-status.txt"), &local);
+    Some(local)
+}
+fn test_proxy() {
+    let Some(local) = local_proxy() else { return };
     let status = tg_release().unwrap_or_else(|_| "нет связи с GitHub".into());
     if cancelled().is_err() {return}
     log(
@@ -77,16 +81,36 @@ fn paste(h: HWND) -> String {
     }
 }
 impl App {
-    fn launch(&mut self, job: &str) {self.launch_with_proxy(job,true)}
-    fn launch_with_proxy(&mut self, job:&str, proxy_enabled:bool){
+    fn launch(&mut self, job: &str) {
+        self.launch_with_proxy(job, true)
+    }
+    fn launch_with_proxy(&mut self, job: &str, proxy_enabled: bool) {
+        #[cfg(feature = "terminal")]
+        if self.terminal.offline {
+            self.terminal.offline_notice();
+            return;
+        }
         if self.work.is_some() {
             return;
         }
-        self.notice=None;
-        self.timer=CheckTimer::Idle;
+        if job == "proxyrestart" && self.login.proxy.is_some() {
+            self.inform("TGWSProxy", "идёт проверка порта", "повторите после завершения", 3000);
+            return;
+        }
+        self.login.notify = false;
+        self.notice = None;
+        #[cfg(feature = "terminal")]
+        {
+            self.terminal.pending = None;
+        }
+        if !cfg!(feature = "terminal") {
+            self.timer = CheckTimer::Idle;
+        }
         self.fresh_measurement = false;
         self.proxy_fresh = !proxy_enabled;
-        if !proxy_enabled { self.tg_status="автозапуск выключен".into(); }
+        if !proxy_enabled {
+            self.tg_status = "автозапуск выключен".into();
+        }
         if pause_state() != 0
             && !matches!(
                 job,
@@ -99,30 +123,27 @@ impl App {
             self.until = Some(Instant::now() + ms(2000));
             return;
         }
-        if job.starts_with("import:") && active(&self.profile.root).is_err() {
-            alert("Закройте другой экземпляр zapret перед импортом.");
-            return;
-        }
-        if !self.setup
-            && job != "self"
-            && job != "latest"
-            && job != "clear_pool"
-            && job != "proxyrestart"
-            && active(&self.profile.root).is_err()
-        {
-            self.status = "Работает другая копия zapret".into();
-            self.progress = -1;
-            self.toast = true;
-            self.until = Some(Instant::now() + ms(2000));
-            return;
+        if !self.setup && !matches!(job, "self" | "latest" | "clear_pool" | "proxyrestart") {
+            if let Err(error) = active(&self.profile.root) {
+                self.status = format!("Не удалось проверить состояние zapret · {error:#}");
+                self.progress = -1;
+                self.toast = true;
+                self.until = Some(Instant::now() + ms(2000));
+                #[cfg(feature = "terminal")]
+                {
+                    self.terminal.unknown = true;
+                    self.terminal.stopped = false;
+                }
+                return;
+            }
         }
         if let Err(e) = cancel::begin() {
             self.progress = -1;
             self.status = format!("{e:#}");
             return;
         }
-        if matches!(job,"startup"|"check"|"scan"|"connected") || profile_id(job) {
-            self.timer=CheckTimer::Running(Instant::now());
+        if matches!(job, "startup" | "check" | "scan" | "connected" | "quick") || profile_id(job) {
+            self.timer = CheckTimer::Running(Instant::now());
         }
         self.job = job.into();
 
@@ -138,6 +159,8 @@ impl App {
         } else {
             self.choice.clone()
         };
+        let login_proxy = job == "startup" && proxy_enabled && self.login.proxy.is_none();
+        let proxy_enabled = proxy_enabled && !login_proxy && self.login.proxy.is_none();
         let job = job.to_string();
         let root = self.profile.root.clone();
         let expected = self.release.clone();
@@ -176,17 +199,37 @@ impl App {
                         }
                         Ok(())
                     } else {
-                        dispatch(match job.as_str() {
+                        let mode = match job.as_str() {
                             "check" => "current",
                             "startup" => "check",
                             other => other,
-                        })
+                        };
+                        #[cfg(feature = "terminal")]
+                        {
+                            if same(&env::current_exe()?, &exe()) {
+                                dispatch(mode)
+                            } else {
+                                dispatch_search(mode, &root)
+                            }
+                        }
+                        #[cfg(not(feature = "terminal"))]
+                        {
+                            dispatch(mode)
+                        }
                     }
                 })();
-                if let Some(proxy)=proxy{let _=proxy.join();}
+                if let Some(proxy) = proxy {
+                    let _ = proxy.join();
+                }
                 res
             }
         }));
+        if self.job == "startup" {
+            self.login.mark("проверка передана в фоновый поток");
+        }
+        if login_proxy {
+            self.login.proxy = Some(thread::spawn(local_proxy));
+        }
     }
     fn finished_result(&mut self, result: Result<()>, terminal: &str) -> Result<()> {
         // The last report can arrive between the first poll and join, including
@@ -252,14 +295,33 @@ impl App {
             self.diag = self.probing.take().unwrap().join().unwrap_or_default();
         }
         if self.lookup.as_ref().is_some_and(|job| job.is_finished()) {
+            let login = std::mem::take(&mut self.login.lookup);
+            if login {
+                self.login.mark("получен результат проверки обновлений");
+            }
             match self.lookup.take().unwrap().join() {
                 Ok(Ok(tag)) => {
+                    #[cfg(not(test))]
                     log(
                         home().join("watch.log"),
                         &format!("Версия happy zapret на GitHub · {tag}"),
                     );
                     self.release = available(&tag);
-                    if self.page == Updates && self.work.is_none() {
+                    if login && self.auto_update && self.release.is_some() && self.work.is_none() {
+                        self.login.notify = true;
+                    }
+                    #[cfg(feature = "terminal")]
+                    {
+                        self.terminal.app_status = self
+                            .release
+                            .as_ref()
+                            .map(|v| format!("доступна {v}"))
+                            .unwrap_or_else(|| "установлена актуальная версия".into());
+                    }
+                    if !cfg!(feature = "terminal")
+                        && self.page == Updates
+                        && self.work.is_none()
+                    {
                         self.status = self
                             .release
                             .as_ref()
@@ -267,11 +329,21 @@ impl App {
                             .unwrap_or_else(|| "Установлена актуальная версия".into());
                     }
                 }
-                _ => {
+                failure => {
                     self.auto_pending = false;
-                    if self.page == Updates && self.work.is_none() {
+                    #[cfg(feature = "terminal")]
+                    {
+                        self.terminal.app_status = self.terminal.failure(0, failure);
+                    }
+                    #[cfg(not(feature = "terminal"))]
+                    let _ = failure;
+                    if !cfg!(feature = "terminal")
+                        && self.page == Updates
+                        && self.work.is_none()
+                    {
                         self.status = "Нет связи или доступа к релизам GitHub".into();
                     }
+                    #[cfg(not(test))]
                     log(
                         home().join("watch.log"),
                         "Не удалось проверить версию happy zapret на GitHub",
@@ -342,7 +414,16 @@ impl App {
                         }
                     }
                 }
+                #[cfg(feature = "terminal")]
+                if self.terminal.enabled {
+                    self.refresh_running_state();
+                    if self.progress < 0 && self.status.contains("ошибка восстановления")
+                    {
+                        self.terminal.show_error(self.status.clone());
+                    }
+                }
                 self.until = Some(Instant::now() + ms(2000));
+                self.finish_login(latest_app_tag);
                 self.job.clear();
             }
         }
@@ -351,6 +432,7 @@ impl App {
             self.notice=None;
             self.until = None
         }
+        self.poll_login();
     }
     fn choose(&mut self, mut p: P) -> Result<()> {
         if p.ends_with("bin") {
@@ -378,6 +460,11 @@ impl App {
         Ok(())
     }
     fn act(&mut self, h: HWND, id: &str) -> Result<bool> {
+        #[cfg(feature = "terminal")]
+        if self.terminal.offline && !offline_action(id) {
+            self.terminal.offline_notice();
+            return Ok(false);
+        }
         if self.work.is_some()
             && !matches!(
                 id,
@@ -398,7 +485,17 @@ impl App {
         {
             return Ok(false);
         }
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled && self.terminal_action(h, id)? {
+            return Ok(false);
+        }
         match id {
+            "threads1"|"threads2"|"threads4"=>{
+                let mut next=self.search;
+                next.width=id[7..].parse()?;
+                next.save()?;
+                self.search=next;
+            }
             "width"|"watch-toggle"|"swap-mode"=>{
                 let mut next=self.search;
                 match id {
@@ -451,6 +548,10 @@ impl App {
                 ShowWindow(h, SW_MINIMIZE);
             },
             "open" => {
+                if self.login.notice && self.notice.is_some() {
+                    self.page = Updates;
+                    self.login.notice = false;
+                }
                 self.notice=None;
                 self.visible = true;
                 self.toast = false;
@@ -462,7 +563,7 @@ impl App {
             "dismiss" => {self.toast=false;self.notice=None},
             "later" => self.release = None,
             "settings" | "sample" | "bg0" | "bg1" | "bg2" | "defaults" | "opacity+"
-            | "opacity-" | "blur-" | "blur+" | "motion" | "compact" | "expand" | "art0" | "art1" | "art2"
+            | "opacity-" | "blur-" | "blur+" | "motion" | "art-motion" | "compact" | "expand" | "art0" | "art1" | "art2"
             | "art3" | "tg_start" | "auto_update" => self.style_action(id)?,
             "glass" => {
                 self.glass = (self.glass + 1) % 3;
@@ -535,6 +636,8 @@ impl App {
             }
             "updates" => {
                 self.page = Updates;
+                #[cfg(feature="terminal")]
+                if self.terminal.enabled {return Ok(false)}
                 self.status = self
                     .release
                     .as_ref()
@@ -580,7 +683,7 @@ impl App {
             "clear_pool" => self.launch(id),
             "check" => self.launch(id),
             "lookup" if self.lookup.is_none() => {
-                self.status = "Проверяю версию…".into();
+                if !cfg!(feature="terminal"){self.status = "Проверяю версию…".into();}
                 self.lookup = Some(thread::spawn(latest_app_tag));
             }
             "self" => {

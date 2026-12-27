@@ -1,5 +1,9 @@
 impl App {
     fn views(&self, c: &mut Canvas, page: Page) {
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled {
+            return self.terminal_tabs(c, page);
+        }
         for (i, (label, id, p)) in [
             ("Замеры", "details", Details),
             ("Профили", "history", Table),
@@ -35,10 +39,16 @@ impl App {
             .map(|(a, s)| (a, s))
             .unwrap_or((&self.alt, &self.data));
         c.text(
-            25,
+            34,
             65,
-            226,
-            if name.len() > 13 { 18 } else { 26 },
+            216,
+            if name.len() > 18 {
+                15
+            } else if name.len() > 13 {
+                18
+            } else {
+                26
+            },
             name,
             255,
             true,
@@ -75,6 +85,12 @@ impl App {
                 29,
                 if hot {
                     45
+                } else if cfg!(feature = "terminal") {
+                    if i < 3 {
+                        21
+                    } else {
+                        0
+                    }
                 } else if i < 3 {
                     23
                 } else if i % 2 == 0 {
@@ -115,11 +131,47 @@ impl App {
                 )
             }
         }
-        c.t(25, 500, 860, 14, &hint);
-        if let Some(badge)=self.pool.badge(name){
-            c.t(25,559,640,14,&format!("hidden pool  /  {badge}  ·  последний подбор"));
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled {
+            c.rule(34, 502, 844);
+            c.text(34, 514, 844, 14, &hint, 228, true, false, 0);
+            let note = self
+                .pool
+                .badge(name)
+                .map(|s| format!("скрытый пул · {s}"))
+                .unwrap_or_else(|| "p95 по успешным запросам · × ошибка".into());
+            c.text(34, 562, 575, 14, &note, 183, true, false, 0);
+            c.primary(
+                676,
+                551,
+                202,
+                38,
+                if self.selected.is_some() {
+                    "к таблице"
+                } else {
+                    "к профилю"
+                },
+                "close",
+            );
+            return;
         }
-        c.label(25,526,856,14,"P95 по успешным запросам. Близкие лидеры проходят два раунда по 10 серий.");
+        c.t(25, 500, 860, 14, &hint);
+        if let Some(badge) = self.pool.badge(name) {
+            c.t(
+                25,
+                559,
+                640,
+                14,
+                &format!("hidden pool  /  {badge}  ·  последний подбор"),
+            );
+        }
+        c.label(
+            25,
+            526,
+            856,
+            14,
+            "P95 по успешным запросам. Близкие лидеры проходят два раунда по 10 серий.",
+        );
         c.button(
             681,
             550,
@@ -136,8 +188,40 @@ impl App {
     }
     fn diagnostic(&self, c: &mut Canvas) {
         self.views(c, Diag);
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled {
+            c.text(
+                34,
+                72,
+                690,
+                21,
+                "проверка соединения",
+                c.accent,
+                true,
+                true,
+                0,
+            );
+            c.text(
+                34,
+                102,
+                844,
+                14,
+                "код http  /  tls, мс  /  весь запрос, мс",
+                203,
+                true,
+                false,
+                0,
+            );
+            c.rule(34, 380, 844);
+            c.rule(34, 537, 844);
+        } else {
+            c.text(24, 73, 675, 22, "Проверка соединения", 255, false, true, 0);
+        }
+        #[cfg(not(feature = "terminal"))]
         c.text(24, 73, 675, 22, "Проверка соединения", 255, false, true, 0);
-        c.label(24,100,864,14,"Код HTTP · от начала до завершения TLS / весь HTTPS-запрос. Время в мс, без запуска curl.");
+        if !cfg!(feature = "terminal") {
+            c.label(24,100,864,14,"Код HTTP · от начала до завершения TLS / весь HTTPS-запрос. Время в мс, без запуска curl.");
+        }
         for (x, h) in [(34, "Узел"), (350, "TLS 1.2"), (616, "TLS 1.3")] {
             c.t(x, 134, 240, 15, h)
         }
@@ -175,6 +259,49 @@ impl App {
                 18,
                 self.diag.ping.get(i).map(String::as_str).unwrap_or("—"),
             )
+        }
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled {
+            c.text(
+                34,
+                482,
+                844,
+                14,
+                "icmp до dns-серверов · прочерк означает отсутствие ответа",
+                180,
+                true,
+                false,
+                0,
+            );
+            c.text(
+                34,
+                507,
+                844,
+                14,
+                "http 404 · сервер ответил, ресурс не найден",
+                180,
+                true,
+                false,
+                0,
+            );
+            c.t(34, 562, 540, 14, "проверка не меняет профиль");
+            c.primary(
+                631,
+                551,
+                247,
+                38,
+                if self.probing.is_some() {
+                    "проверяю…"
+                } else {
+                    "запустить диагностику"
+                },
+                if self.probing.is_none() {
+                    "diagnose"
+                } else {
+                    ""
+                },
+            );
+            return;
         }
         c.label(26,488,864,14,"ICMP до DNS-серверов. Нет ответа — возможна фильтрация. Эти данные не влияют на выбор профиля.");
         c.label(

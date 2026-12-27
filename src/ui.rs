@@ -20,7 +20,7 @@ impl Page {
     fn canvas<'a>(self, h: HWND, page: &mut Page, cache: &'a mut Option<Canvas>) -> &'a mut Canvas {
         let (w, hgt) = self.size();
         if cache.is_none() {
-            let c = Canvas::new(w, hgt);
+            let c = Canvas::for_window(h, w, hgt);
             if unsafe { IsWindowVisible(h) } != 0 {
                 c.resize_at_current_position(h)
             } else {
@@ -28,7 +28,7 @@ impl Page {
             }
             *cache = Some(c);
         } else if page.size() != self.size() {
-            let c = Canvas::new(w, hgt);
+            let c = Canvas::for_window(h, w, hgt);
             c.resize_at_current_position(h);
             *cache = Some(c);
         }
@@ -82,6 +82,8 @@ fn prog(c: &Canvas, x: i32, y: i32, width: i32, n: i32) {
     )
 }
 struct App {
+    #[cfg(feature = "terminal")]
+    terminal: Terminal,
     look: Look,
     appeared: Instant,
     reveal: Instant,
@@ -95,6 +97,7 @@ struct App {
     accept_queued: bool,
     auto_update: bool,
     auto_pending: bool,
+    login: LoginState,
     glass: usize,
     can_blur: bool,
     visible: bool,
@@ -220,7 +223,7 @@ impl App {
             .first()
             .map(|x| x.display().to_string())
             .unwrap_or_default();
-        let glass = read(home().join("glass.txt"))
+        let glass = read(look_path(&home(), GLASS_FILE, "preview-glass.txt"))
             .trim()
             .parse::<usize>()
             .ok()
@@ -256,7 +259,10 @@ impl App {
             accept_queued: false,
             auto_update: read(home().join("auto-update.txt")).trim() == "1",
             auto_pending: false,
+            login: LoginState::default(),
             art_time: 0.,
+            #[cfg(feature = "terminal")]
+            terminal: Terminal::default(),
             look,
             appeared: Instant::now(),
             reveal: Instant::now(),
@@ -708,7 +714,7 @@ impl App {
             13,
             &format!(
                 "TGWS  ·  {}",
-                if progress == 0 || self.tg_status.is_empty() || (busy && !self.proxy_fresh)
+                if progress == 0 || self.tg_status.is_empty() || ((busy || self.login.proxy.is_some()) && !self.proxy_fresh)
                 {
                     "Ожидание"
                 } else {
@@ -783,6 +789,8 @@ impl App {
     }
     fn render(&self, c: &mut Canvas, page: Page) {
         c.start();
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled && self.terminal_page(c, page) {return}
         let busy = self.work.is_some();
         let n = self.progress;
         if page != Toast {
@@ -1154,13 +1162,15 @@ impl App {
                     10,
                     130,
                     36,
-                    if self.tails {
+                    if cfg!(feature="terminal"){
+                        if self.tails {"[ p95 ] ⇄"}else{"[ медианы ] ⇄"}
+                    }else if self.tails {
                         "P95  ⇄"
                     } else {
                         "Медианы  ⇄"
                     },
                     "tails",
-                    0,
+                    if cfg!(feature="terminal"){2}else{0},
                 );
                 let mut hint = format!(
                     "{}    ·    {}–{} из {}",
@@ -1172,7 +1182,7 @@ impl App {
                 let xs = [34, 205, 356, 434, 512, 600, 667, 735, 818];
                 for (x, t) in xs.into_iter().zip([
                     "Профиль",
-                    "hidden pool",
+                    if cfg!(feature="terminal"){"скрытый пул"}else{"hidden pool"},
                     "YouTube",
                     "Discord",
                     "Cloudflare",
@@ -1208,6 +1218,8 @@ impl App {
                         33,
                         if hot {
                             52
+                        } else if cfg!(feature="terminal") {
+                            if active {30}else if i%2==0{10}else{0}
                         } else if i == 0 {
                             35
                         } else if i % 2 == 0 {
@@ -1257,7 +1269,7 @@ impl App {
                                     "не запущен"
                                 }
                             } else {
-                                "not tested"
+                                "нет замеров"
                             },
                             170,
                             true,
@@ -1283,6 +1295,16 @@ impl App {
                         c.t(xs[7], y + 6, 48, 14, &val(quality(s)));
                     }
                     let pick = format!("pick{i}");
+                    #[cfg(feature = "terminal")]
+                    if self.terminal.enabled {
+                        let here = active && !self.terminal.stopped && !self.terminal.unknown;
+                        if here {
+                            c.text(784, y + 6, 100, 14, "[ активен ]", c.accent, true, true, 1)
+                        } else if !s[0].is_empty() || self.pool.contains(a) || active {
+                            c.link(784, y + 1, 100, 31, "выбрать", &pick);
+                        }
+                        continue;
+                    }
                     c.button(
                         790,
                         y + 2,
@@ -1302,6 +1324,30 @@ impl App {
                         },
                         if i == 0 { 1 } else { 2 },
                     )
+                }
+                #[cfg(feature = "terminal")]
+                if self.terminal.enabled {
+                    c.text(34, 66, 748, 14, &hint, 192, true, false, 0);
+                    if self.offset > 0 {
+                        c.link(782, 60, 46, 30, "[↑]", "prevrows");
+                    }
+                    if self.offset + PROFILE_ROWS < self.rows.len() {
+                        c.link(832, 60, 46, 30, "[↓]", "nextrows");
+                    }
+                    c.rule(34, 535, 844);
+                    c.text(
+                        34,
+                        561,
+                        605,
+                        14,
+                        "★ финалист   ! есть ошибки   ·   строка открывает замеры",
+                        203,
+                        true,
+                        false,
+                        0,
+                    );
+                    c.primary(677, 550, 201, 38, "оставить текущий", "close");
+                    return;
                 }
                 c.label(25, 65, 748, 14, &hint);
                 if self.rows.len() > PROFILE_ROWS {
@@ -1326,6 +1372,9 @@ impl App {
     }
 }
 
+#[cfg(feature = "terminal")]
+include!("terminal.rs");
+include!("login_ui.rs");
 include!("actions.rs");
 include!("views.rs");
 include!("appearance.rs");
@@ -1343,7 +1392,13 @@ fn stop_tray() {
     }
 }
 const SIGNAL: u32 = WM_APP + 10;
+const REFIT_DISPLAY: u32 = WM_APP + 11;
 unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    if matches!(m, WM_DPICHANGED | WM_DISPLAYCHANGE) {
+        // Refresh the backing bitmap on the GUI thread after the monitor change.
+        PostMessageW(h, REFIT_DISPLAY, 0, 0);
+        return 0;
+    }
     if m == WM_CLOSE {
         PostMessageW(h, SIGNAL, 5, 0);
         return 0;
@@ -1415,12 +1470,17 @@ impl Drag {
     }
 }
 pub fn run(mode: &str) -> Result<()> {
+    let entered = Instant::now();
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize as _);
         windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
-        let setup = !same(&env::current_exe()?, &exe())
+        // The renderer must never determine whether a downloaded EXE runs setup.
+        // Only the interactive test harness is a read-only window.
+        let offline = cfg!(test);
+        let setup = !offline && (!same(&env::current_exe()?, &exe())
             || Profile::load().is_err()
-            || read(vault().join("ready")).trim() != sid()?;
+            || read(vault().join("ready")).trim() != sid()?);
+        let mode = if offline { "" } else { mode };
         let cls = if setup {
             "HappyZapret.Setup2"
         } else {
@@ -1428,6 +1488,7 @@ pub fn run(mode: &str) -> Result<()> {
         };
         let mux = Handle(CreateMutexW(null(), 0, w(format!(r"Local\{cls}")).as_ptr()));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            ensure!(!offline, "Закройте главное окно happy zapret перед тестом интерфейса.");
             for _ in 0..40 {
                 let h = FindWindowW(w(cls).as_ptr(), null());
                 if !h.is_null() {
@@ -1465,25 +1526,30 @@ pub fn run(mode: &str) -> Result<()> {
         let h = create(cls, false);
         let pop = create("HappyZapret.Toast2", true);
         ensure!(!h.is_null() && !pop.is_null(), "Не удалось создать окно");
-        if !setup && tray().is_null() {
+        let mut tray_pending = None;
+        if !offline && !setup && tray().is_null() {
             hidden(vault().join("happy-tray.exe")).spawn()?;
-            for _ in 0..50 {
-                if !tray().is_null() {
-                    break;
-                }
-                thread::sleep(ms(20));
-            }
+            tray_pending = Some(Instant::now());
         }
         let mut app = App::new(setup);
-        if !setup && !configure_watch(app.search) && app.search.enabled {
-            app.search.enabled = false;
-            app.search.save()?;
-            app.inform(
-                "мониторинг отключён",
-                "не удалось занять клавиши",
-                "освободите ctrl + alt + L или выберите автозамену",
-                6000,
-            );
+        #[cfg(feature = "terminal")]
+        {
+            app.start_terminal();
+            app.terminal.offline = offline;
+            #[cfg(test)]
+            if std::env::var("HZ_UI_TEST_RENDERER").as_deref() == Ok("legacy") {
+                app.terminal.enabled = false;
+            }
+        }
+        #[cfg(feature = "terminal")]
+        let terminal = app.terminal.enabled;
+        #[cfg(not(feature = "terminal"))]
+        let terminal = false;
+        if !offline && !setup && tray_pending.is_none() && mode != "/startup" {
+            app.configure_tray()?;
+        }
+        if mode == "/startup" {
+            tray_pending.get_or_insert(Instant::now());
         }
         app.visible = setup
             || !matches!(
@@ -1498,6 +1564,10 @@ pub fn run(mode: &str) -> Result<()> {
         let mut painted_report = None;
         let mut painted_samples = None;
         let mut growing = false;
+        #[cfg(feature = "terminal")]
+        let mut painted_effects = None;
+        #[cfg(feature = "terminal")]
+        let mut toast_frame = None;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
         let mut main_surface = Surface::default();
@@ -1511,7 +1581,9 @@ pub fn run(mode: &str) -> Result<()> {
         let mut start = (!setup && mode == "/startup").then(Instant::now);
         if start.is_some() {
             app.toast = true;
-            app.status = "Ожидаю сеть…".into();
+            app.login.started = Some(entered);
+            app.login.mark("интерфейс готов");
+            app.status = "Запускаю профиль…".into();
             app.progress = 0;
         }
         if !setup && start.is_none() {
@@ -1532,7 +1604,6 @@ pub fn run(mode: &str) -> Result<()> {
         PostMessageW(h, WM_TIMER, 1, 0);
         let mut msg = MSG::default();
         let mut idle = 0;
-        let mut net_waits = 0;
         let mut resume_requested = false;
         let mut slider = None;
         let mut drag = Drag::default();
@@ -1541,21 +1612,57 @@ pub fn run(mode: &str) -> Result<()> {
 
             let mut id = String::new();
             match msg.message {
+                REFIT_DISPLAY if msg.hwnd == h || is_pop => {
+                    if is_pop {
+                        toast_canvas = None;
+                        last_toast = None;
+                        toast_opaque = false;
+                    } else {
+                        main_canvas = None;
+                        painted_second = None;
+                    }
+                }
                 WM_TIMER if msg.hwnd == h && msg.wParam == 1 => {
-                    if start.is_some_and(|s| Instant::now() >= s) {
-                        if net_waits < 60 && !network_available() {
-                            net_waits += 1;
-                            start = Some(Instant::now() + ms(500))
+                    if start.take().is_some() {
+                        if pause_state() == 0 {
+                            app.launch_with_proxy("startup", app.tg_start)
                         } else {
-                            start = None;
-                            if pause_state() == 0 {
-                                app.launch_with_proxy("startup", app.tg_start)
-                            } else {
-                                app.toast = false;
-                            }
+                            app.toast = false;
+                        }
+                    } else if let Some(t) = tray_pending {
+                        if !tray().is_null() {
+                            tray_pending = None;
+                            app.configure_tray()?;
+                        } else if t.elapsed() >= ms(3000) {
+                            tray_pending = None;
+                            log(home().join("watch.log"), "Трей не готов · проверьте мониторинг");
                         }
                     }
+                    #[cfg(feature = "terminal")]
+                    let waiting = (
+                        app.lookup.is_some(),
+                        app.probing.is_some(),
+                        app.terminal.zap_check.is_some(),
+                        app.terminal.tg_check.is_some(),
+                    );
                     app.poll();
+                    #[cfg(feature = "terminal")]
+                    {
+                        if app.terminal.expire() {
+                            app.revision = app.revision.wrapping_add(1);
+                        }
+                        app.terminal.poll();
+                        if waiting
+                            != (
+                                app.lookup.is_some(),
+                                app.probing.is_some(),
+                                app.terminal.zap_check.is_some(),
+                                app.terminal.tg_check.is_some(),
+                            )
+                        {
+                            app.revision = app.revision.wrapping_add(1);
+                        }
+                    }
                     if app.accept_queued && app.work.is_none() {
                         app.accept_queued = false;
                         app.background(true);
@@ -1572,11 +1679,55 @@ pub fn run(mode: &str) -> Result<()> {
                                 e.saturating_duration_since(Instant::now()) < ms(300)
                             })) {
                         32
+                    } else if terminal
+                        && app.look.animate_art
+                        && app.look.art == 1
+                        && (app.toast
+                            || (app.visible
+                                && IsIconic(h) == 0
+                                && matches!(app.page, Main | Compact | Settings | Setup)))
+                    {
+                        let t = animation_start.elapsed().as_millis();
+                        ((t * 12 / 1000 + 1) * 1000).div_ceil(12) - t
                     } else {
                         100 - animation_start.elapsed().as_millis() % 100
                     };
+                    #[cfg(feature = "terminal")]
+                    let delay = if app.terminal.enabled
+                        && app.visible
+                        && !app.toast
+                        && !growing
+                        && app.work.is_none()
+                        && start.is_none()
+                        && !app.accept_queued
+                        && !waiting.0
+                        && !waiting.1
+                        && !waiting.2
+                        && !waiting.3
+                        && app.terminal.pending.is_none()
+                        && app.terminal.pulse().is_none()
+                        && !(app.page == Main && app.reveal_step() < BAR_STEPS)
+                        && (!matches!(app.page, Main | Compact | Settings | Setup)
+                            || app.look.art >= 2
+                            || (!app.look.animate_art && !app.terminal.zoom)
+                            || app.terminal.still.is_some()
+                            || app.terminal.message.is_some())
+                    {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default();
+                        (1000 - now.as_millis() % 1000).min(500)
+                    } else {
+                        delay
+                    };
+                    #[cfg(feature = "terminal")]
+                    let delay = if app.terminal.enabled && app.visible && IsIconic(h) == 0
+                        && app.page == Main && growing && app.reveal_step() < BAR_STEPS
+                    { delay.min(BAR_DURATION_MS / BAR_STEPS as u128) } else { delay };
                     SetTimer(h, 1, delay.max(10) as u32, None);
-                    if !app.visible && !app.toast && app.work.is_none() && start.is_none() {
+                    if !app.visible && !app.toast && app.work.is_none() && start.is_none()
+                        && app.lookup.is_none() && app.login.proxy.is_none() && tray_pending.is_none()
+                    {
                         idle += 1;
                         if idle >= 20 {
                             break;
@@ -1585,7 +1736,22 @@ pub fn run(mode: &str) -> Result<()> {
                         idle = 0
                     }
                 }
+                #[cfg(feature = "terminal")]
+                0x02a3 if msg.hwnd == h => {
+                    // WM_MOUSELEAVE
+                    if let Some(canvas) = main_canvas.as_mut() {
+                        canvas.hot.clear();
+                    }
+                }
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    #[cfg(feature = "terminal")]
+                    if !is_pop && msg.message == WM_MOUSEMOVE {
+                        let mut t = TRACKMOUSEEVENT::default();
+                        t.cbSize = size_of_val(&t) as u32;
+                        t.hwndTrack = h;
+                        t.dwFlags = TME_LEAVE;
+                        TrackMouseEvent(&mut t);
+                    }
                     if drag.handle(h, &msg) {
                         continue;
                     }
@@ -1665,6 +1831,9 @@ pub fn run(mode: &str) -> Result<()> {
                     id = "paste".into()
                 }
                 SIGNAL => {
+                    if offline && !matches!(msg.wParam, 1 | 5 | 6) {
+                        continue;
+                    }
                     if matches!(msg.wParam, 8 | 9) {
                         if start.is_none() {
                             app.background(msg.wParam == 9);
@@ -1700,17 +1869,41 @@ pub fn run(mode: &str) -> Result<()> {
             if !id.is_empty() {
                 if matches!(
                     id.as_str(),
-                    "check" | "scan" | "connected" | "quick" | "restart" | "resume" | "proxyrestart"
+                    "check"
+                        | "scan"
+                        | "connected"
+                        | "quick"
+                        | "restart"
+                        | "resume"
+                        | "proxyrestart"
                 ) || id.starts_with("pause")
                     || profile_id(&id)
                 {
                     start = None
                 }
+                #[cfg(feature = "terminal")]
+                if id == "tray-menu" {
+                    id = app.menu(h)?;
+                }
+                #[cfg(feature = "terminal")]
+                if app.terminal.enabled {
+                    SetTimer(h, 1, 25, None);
+                }
                 match app.act(h, &id) {
                     Ok(true) => break,
                     Err(e) => {
-                        app.status = e.to_string();
-                        alert(&app.status)
+                        #[cfg(feature = "terminal")]
+                        if app.terminal.enabled {
+                            app.terminal.show_error(format!("{e:#}"));
+                            app.visible = true;
+                        } else {
+                            alert(&e.to_string())
+                        }
+                        #[cfg(not(feature = "terminal"))]
+                        {
+                            app.status = e.to_string();
+                            alert(&app.status)
+                        }
                     }
                     _ => {}
                 }
@@ -1718,18 +1911,22 @@ pub fn run(mode: &str) -> Result<()> {
             let drawable = app.visible && IsIconic(h) == 0;
             let main_open = !app.setup && drawable;
             if app.auto_update
+                && !offline
                 && main_open
+                && start.is_none()
+                && app.job != "startup"
                 && !was_open
                 && matches!(app.page, Main | Compact)
                 && app.lookup.is_none()
             {
+                // Only an explicit foreground launch may start an automatic update.
                 app.auto_pending = true;
                 app.lookup = Some(thread::spawn(latest_app_tag));
             }
             was_open = main_open;
             if app.toast || (drawable && matches!(app.page, Main | Compact | Setup | Settings)) {
                 app.art_time = animation_start.elapsed().as_secs_f64();
-                app.frame = if app.look.motion {
+                app.frame = if app.look.animate_art {
                     app.art
                         .as_ref()
                         .map_or(0, |art| art.frame(animation_start.elapsed()))
@@ -1753,7 +1950,8 @@ pub fn run(mode: &str) -> Result<()> {
                         app.work.is_some(),
                         app.release.is_some(),
                     );
-                    let partial = matches!(app.page, Main | Compact | Setup | Settings)
+                    let partial = (terminal
+                        || matches!(app.page, Main | Compact | Setup | Settings))
                         && msg.message == WM_TIMER
                         && msg.hwnd == h
                         && msg.wParam == 1
@@ -1762,7 +1960,54 @@ pub fn run(mode: &str) -> Result<()> {
                         && main_canvas.is_some()
                         && page == app.page;
                     let c = app.page.canvas(h, &mut page, &mut main_canvas);
-                    if partial {
+                    #[cfg(feature = "terminal")]
+                    let effects = (app.reveal_step(), app.art_index(), app.terminal.pulse());
+                    #[cfg(feature = "terminal")]
+                    let terminal_patch = app.terminal.enabled && partial
+                        && painted_report == Some(app.report_id)
+                        && painted_samples == Some(samples)
+                        && painted_elapsed.is_some() == elapsed.is_some()
+                        && painted_effects.is_some();
+                    #[cfg(not(feature = "terminal"))]
+                    let terminal_patch = false;
+                    if terminal_patch {
+                        #[cfg(feature = "terminal")]
+                        {
+                            let (bars, frame, pulse) = painted_effects.unwrap();
+                            if app.has_clock(page) && painted_second.as_ref() != Some(&stamp) {
+                                App::draw_clock(c, &stamp);
+                                c.show_art(surface, app.alpha(), (277, 16, 104, 28));
+                            }
+                            if app.terminal.message.is_none() {
+                                if pulse != effects.2 {
+                                    if let Some(area) = app.patch_option(c, page) {
+                                        c.show_art(surface, app.alpha(), area);
+                                    }
+                                }
+                                if matches!(page, Main | Compact) && !app.terminal.zoom
+                                    && painted_elapsed != elapsed && app.terminal.pending.is_none()
+                                {
+                                    let (right, y) = if page == Compact { (412, 225) }
+                                        else if app.work.is_some() { (878, 396) } else { (486, 396) };
+                                    App::terminal_timer(c, right, y, elapsed.unwrap());
+                                    c.show_art(surface, app.alpha(), (right - 82, y, 82, 24));
+                                }
+                                if page == Main && !app.terminal.zoom && bars != effects.0 {
+                                    app.terminal_bars(c, false, effects.0);
+                                    c.show_art(surface, app.alpha(), (54, 330, 803, 28));
+                                }
+                                if matches!(page, Main | Compact | Settings | Setup) && frame != effects.1 {
+                                    if let Some(area) = app.terminal_animation(c, page) {
+                                        c.show_art(surface, app.alpha(), area);
+                                        if app.terminal.zoom && page != Compact {
+                                            app.frame_counter(c);
+                                            c.show_art(surface, app.alpha(), (36, 565, 160, 24));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if partial && !terminal {
                         let report_changed = painted_report != Some(app.report_id);
                         let samples_changed = painted_samples != Some(samples);
                         if report_changed && matches!(page, Main | Compact | Setup) {
@@ -1770,15 +2015,15 @@ pub fn run(mode: &str) -> Result<()> {
                                 c.show_art(surface, app.alpha(), area);
                             });
                         }
+                        if app.look.animate_art && (page != Main || app.release.is_none())
+                            && matches!(app.look.art, 0 | 1)
+                        {
+                            let area = app.refresh_art(c, page);
+                            c.show_art(surface, app.alpha(), area);
+                        }
                         if app.look.motion {
                             if app.work.is_some() && matches!(page, Main | Compact | Setup) {
                                 let area = app.refresh_logo(c, page);
-                                c.show_art(surface, app.alpha(), area);
-                            }
-                            if (page != Main || app.release.is_none())
-                                && matches!(app.look.art, 0 | 1)
-                            {
-                                let area = app.refresh_art(c, page);
                                 c.show_art(surface, app.alpha(), area);
                             }
                             if growing && page == Main && !samples_changed {
@@ -1807,6 +2052,12 @@ pub fn run(mode: &str) -> Result<()> {
                         c.show(surface, app.alpha(), 255);
                     }
                     growing = app.reveal.elapsed() < ms(500);
+                    #[cfg(feature = "terminal")]
+                    if app.terminal.enabled {
+                        growing = app.look.motion
+                            && ((page == Main && effects.0 < BAR_STEPS) || effects.2.is_some());
+                        painted_effects = Some(effects);
+                    }
                     painted = Some(key);
                     painted_report = Some(app.report_id);
                     painted_samples = Some(samples);
@@ -1829,7 +2080,7 @@ pub fn run(mode: &str) -> Result<()> {
             if app.toast {
                 let mini = toast_canvas.get_or_insert_with(|| {
                     let (w, h) = Toast.size();
-                    let c = Canvas::new(w, h);
+                    let c = Canvas::for_window(pop, w, h);
                     c.place(pop, true);
                     c
                 });
@@ -1848,20 +2099,41 @@ pub fn run(mode: &str) -> Result<()> {
                     255
                 };
                 let surface = toast_surface.target(pop, blur, fade);
-                let key = (app.report_id, app.revision, app.progress, app.work.is_some(),
-                    app.fresh_measurement, app.proxy_fresh, app.alpha(), app.look.art, app.look.motion);
+                let key = (
+                    app.report_id,
+                    app.revision,
+                    app.progress,
+                    app.work.is_some(),
+                    app.fresh_measurement,
+                    app.proxy_fresh,
+                    app.alpha(),
+                    app.look.art,
+                    app.look.motion,
+                    app.look.animate_art,
+                    app.timer.seconds(),
+                );
                 // Monitoring notifications have a different layout. Only their animation
                 // can be updated in place while the same message is on screen.
                 let notice = app.notice.as_ref().map(|_| app.revision);
-                if fade == 255 && toast_opaque && msg.message == WM_TIMER
-                    && last_toast.is_some() && painted_notice == notice
-                {
+                let steady = fade == 255
+                    && toast_opaque
+                    && msg.message == WM_TIMER
+                    && last_toast.is_some()
+                    && painted_notice == notice;
+                if terminal && steady && last_toast == Some(key) {
+                    #[cfg(feature = "terminal")]
+                    if toast_frame != Some(app.art_index()) {
+                        if let Some(region) = app.terminal_animation(mini, Toast) {
+                            mini.show_art(surface, app.alpha(), region);
+                        }
+                    }
+                } else if !terminal && steady {
                     if notice.is_none() && last_toast != Some(key) {
                         app.refresh_report(mini, Toast, false, |c, area| {
                             c.show_art(surface, app.alpha(), area);
                         });
                     }
-                    if app.look.motion && matches!(app.look.art, 0 | 1) {
+                    if app.look.animate_art && matches!(app.look.art, 0 | 1) {
                         let region = app.refresh_art(mini, Toast);
                         mini.show_art(surface, app.alpha(), region);
                     }
@@ -1869,11 +2141,18 @@ pub fn run(mode: &str) -> Result<()> {
                     app.render(mini, Toast);
                     mini.show(surface, app.alpha(), fade);
                 }
+                #[cfg(feature = "terminal")]
+                {
+                    toast_frame = Some(app.art_index());
+                }
                 painted_notice = notice;
                 toast_opaque = fade == 255;
                 last_toast = Some(key);
                 if IsWindowVisible(pop) == 0 {
                     ShowWindow(pop, SW_SHOWNOACTIVATE);
+                    if app.job == "startup" {
+                        app.login.mark("окно уведомления показано");
+                    }
                 }
             } else if IsWindowVisible(pop) != 0 {
                 last_toast = None;
@@ -2848,7 +3127,8 @@ fn search_button_widths() {
             a.render(&mut c, Settings);
             assert_eq!(c.hits.iter().filter(|(_, name)| name == "width").count(), 1);
             for (id, x, y, w) in [
-                ("art0", 24, 360, 207), ("motion", 24, 408, 426),
+                ("art0", 24, 360, 207), ("motion", 24, 408, 207),
+                ("art-motion", 243, 408, 207), ("compact", 462, 408, 426),
                 ("auto_update", 24, 456, 426), ("tg_start", 462, 456, 426),
                 ("width", 24, 504, 207), ("watch-toggle", 243, 504, 207),
                 ("swap-mode", 462, 504, 426), ("defaults", 24, 552, 207),

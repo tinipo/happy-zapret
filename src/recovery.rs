@@ -1,5 +1,39 @@
 use super::*;
 
+// Retry only reads. No process may be stopped or launched on an incomplete snapshot.
+pub(super) fn stable_snapshot<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay in [15, 35, 75, 120] {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(_) => thread::sleep(ms(delay)),
+        }
+    }
+    read()
+}
+
+// After a cancelled job Windows can briefly still list a terminating child.
+// Wait for absence or an exact, owned identity. Never adopt a new PID.
+fn after_cleanup(
+    guard: &Guard,
+    mut current: impl FnMut() -> Result<Option<(u32, String)>>,
+) -> Result<Option<(u32, String)>> {
+    for delay in [0, 30, 60, 120, 240] {
+        if delay != 0 {
+            thread::sleep(ms(delay));
+        }
+        let result = current().and_then(|v| {
+            if let Some((_, id)) = &v {
+                guard.check(Some(id))?;
+            }
+            Ok(v)
+        });
+        if result.is_ok() || delay == 240 {
+            return result;
+        }
+    }
+    unreachable!()
+}
+
 // None = outside an operation. A guarded job may only touch its initial
 // instance or a process whose creation time it recorded during this job.
 #[derive(Clone, Default)]
@@ -12,6 +46,38 @@ impl Guard {
         ensure!(self.expected.as_deref() == current, "профиль изменён извне");
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_launch_waits_for_stale_snapshot_but_never_adopts_another_process() -> Result<()> {
+    let g = Guard {
+        expected: None,
+        touched: true,
+    };
+    let mut tries = 0;
+    let v = after_cleanup(&g, || {
+        tries += 1;
+        match tries {
+            1 => bail!("image query failed"),
+            2 => Ok(Some((22, "stale".into()))),
+            _ => Ok(None),
+        }
+    })?;
+    assert!(v.is_none());
+    assert_eq!(tries, 3);
+    assert!(after_cleanup(&g, || Ok(Some((22, "foreign".into())))).is_err());
+    let mut attempts = 0;
+    let n = stable_snapshot(|| {
+        attempts += 1;
+        if attempts == 1 {
+            bail!("process exited")
+        }
+        Ok(42)
+    })?;
+    assert_eq!(n, 42);
+    assert!(stable_snapshot::<()>(|| bail!("access denied")).is_err());
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,9 +168,11 @@ impl Profile {
         }
         let recovery = (|| -> Result<()> {
             let current = if guard.touched {
-                active(&self.root)?
-                    .map(|pid| isolate::identity(pid).map(|id| (pid, id)))
-                    .transpose()?
+                after_cleanup(&guard, || {
+                    active(&self.root)?
+                        .map(|pid| isolate::identity(pid).map(|id| (pid, id)))
+                        .transpose()
+                })?
             } else {
                 None
             };
@@ -113,7 +181,14 @@ impl Profile {
                 &guard,
                 current,
                 |p, pid, id| terminate_known(pid, &p.root.join(r"bin\winws2.exe"), Some(id)),
-                |p, managed| p.launch_profile(&p.alt.clone(), managed),
+                |p, managed| {
+                    p.launch_profile(&p.alt.clone(), managed)?;
+                    ensure!(
+                        active(&p.root)? == Some(p.owned),
+                        "восстановленный профиль завершился"
+                    );
+                    Ok(())
+                },
             )
         })();
 
@@ -179,6 +254,82 @@ pub(super) fn commit_history(dir: &Path, write: impl FnOnce() -> Result<()>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_job_cancel_during_start_then_restore() -> Result<()> {
+        // Use stdin-bound Windows child processes only. No driver, saved task or connection.
+        fn spawn() -> Result<startup::Launch> {
+            startup::Launch::spawn(
+                hidden(sys("cmd.exe"))
+                    .args(["/d", "/q", "/c", "set /p hz_wait="])
+                    .stdin(std::process::Stdio::piped()),
+            )
+        }
+        let other = spawn()?;
+        let other_id = isolate::identity(other.child.id())?;
+        let mut trials = 0;
+        for delay in [0, 5, 20, 60, 130, 245, 350] {
+            for was_running in [false, true] {
+                for _ in 0..2 {
+                    let mut candidate = spawn()?;
+                    let pid = candidate.child.id();
+                    candidate.check(pid)?;
+                    let handle = Handle(unsafe { OpenProcess(0x100000, 0, pid) });
+                    ensure!(!handle.0.is_null());
+                    thread::sleep(ms(delay));
+                    let token = cancel::USER.child();
+                    token.stop();
+                    assert!(candidate
+                        .wait(Some(&token), ms(500))
+                        .unwrap_err()
+                        .is::<cancel::Cancelled>());
+                    drop(candidate);
+                    let guard = Guard {
+                        expected: None,
+                        touched: true,
+                    };
+                    let current = after_cleanup(&guard, || {
+                        if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+                            return Ok(None);
+                        }
+                        Ok(Some((pid, isolate::identity(pid)?)))
+                    })?;
+                    assert!(current.is_none());
+                    let snapshot = Snapshot {
+                        profile: Profile {
+                            alt: "original".into(),
+                            ..Default::default()
+                        },
+                        running: was_running.then_some(true),
+                    };
+                    let mut state = Profile {
+                        alt: "candidate".into(),
+                        ..Default::default()
+                    };
+                    let mut restored = None;
+                    snapshot.rollback(
+                        &mut state,
+                        &guard,
+                        current,
+                        |_, _, _| panic!("no live candidate remains"),
+                        |saved, managed| {
+                            assert!(managed);
+                            assert_eq!(saved.alt, "original");
+                            let child = spawn()?;
+                            child.check(child.child.id())?;
+                            restored = Some(child);
+                            Ok(())
+                        },
+                    )?;
+                    assert_eq!(state.alt, "original");
+                    assert_eq!(restored.is_some(), was_running);
+                    assert_eq!(isolate::identity(other.child.id())?, other_id);
+                    trials += 1;
+                }
+            }
+        }
+        assert_eq!(trials, 28);
+        Ok(())
+    }
     #[test]
     fn stopped_never_restarts_and_foreign_instance_is_untouched() {
         let mut guard = Guard {

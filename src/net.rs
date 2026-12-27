@@ -290,22 +290,83 @@ fn connections(ids: &[u32], port: u16, ip: Ipv4Addr) -> Option<usize> {
         ok.then_some(count)
     }
 }
+// Keep a read-only handle with Windows write/delete sharing disabled from
+// verification through CreateProcess. A plain existence check is not sufficient.
+fn lock_binary(path: &Path) -> Result<(fs::File, String)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    safe(path)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    Ok((file, format!("{:x}", digest.finalize())))
+}
+
+fn checked_binary(path: &Path, expected: &str) -> Result<fs::File> {
+    let (guard, digest) = lock_binary(path)?;
+    ensure!(
+        digest.eq_ignore_ascii_case(expected.trim()),
+        "Не совпала сумма SHA-256"
+    );
+    Ok(guard)
+}
+
+fn check_proxy_digest(digest: &str, metadata: impl FnOnce() -> Result<Value>) -> Result<()> {
+    if TG_HASH.eq_ignore_ascii_case(digest) {
+        return Ok(());
+    }
+    // A manually updated official build may have a different hash.
+    let r = metadata().context("Не удалось подтвердить версию TGWSProxy через GitHub")?;
+    ensure!(
+        r["draft"] == false && r["prerelease"] == false,
+        "Нет стабильного релиза TGWSProxy"
+    );
+    let asset = r["assets"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .find(|x| x["name"] == TG && x["state"] == "uploaded")
+        })
+        .context("Нет TGWSProxy для Windows в релизе")?;
+    let hash = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .context("В релизе TGWSProxy отсутствует SHA-256")?;
+    ensure!(
+        digest.len() == 64
+            && digest.bytes().all(|c| c.is_ascii_hexdigit())
+            && hash.eq_ignore_ascii_case(digest),
+        "TGWSProxy не совпадает с проверенной или последней официальной сборкой. Запуск отменён"
+    );
+    Ok(())
+}
+
+fn checked_proxy(path: &Path) -> Result<fs::File> {
+    let (guard, digest) = lock_binary(path)?;
+    check_proxy_digest(&digest, || release("tg-ws-proxy"))?;
+    Ok(guard)
+}
+
 pub fn restart_proxy() -> Result<()> {
     let path = tgpath();
-    verify(&fs::read(&path)?, TG_HASH)?;
+    let verified = checked_proxy(&path)?;
     for (pid, p) in processes(TG) {
         if same(&path, &p) && processes(TG).iter().any(|e| e.0 == pid) {
             terminate(pid, &path)?;
         }
     }
     thread::sleep(ms(250));
-    let local = telegram()?;
+    let local = telegram_inner(path, Some(verified))?;
     atomic(home().join("telegram-status.txt"), &local)?;
     report(100, &local, "");
     Ok(())
 }
 pub fn telegram() -> Result<String> {
-    let path = tgpath();
+    telegram_inner(tgpath(), None)
+}
+fn telegram_inner(path: P, mut verified: Option<fs::File>) -> Result<String> {
     ensure!(path.exists(), "TGWSProxy не установлен");
     let cfg = known(&FOLDERID_RoamingAppData).join(r"TgWsProxy\config.json");
     let ids = || {
@@ -315,12 +376,16 @@ pub fn telegram() -> Result<String> {
             .map(|x| x.0)
             .collect::<Vec<_>>()
     };
-    let start = || -> Result<()> {
+    let mut start = || -> Result<()> {
         cancelled()?;
         ensure!(
             unsafe { IsUserAnAdmin() } == 0,
             "Запустите без повышения прав"
         );
+        if verified.is_none() {
+            verified = Some(checked_proxy(&path)?);
+        }
+        cancelled()?;
         Command::new(&path)
             .current_dir(path.parent().unwrap())
             .spawn()?;
@@ -352,7 +417,10 @@ pub fn telegram() -> Result<String> {
         cancelled()?;
         if let Some(n) = connections(&ids(), port, ip) {
             if i >= 12 || n > 0 {
-                cancel::USER.run(async { tokio::time::timeout(ms(2000), tokio::net::TcpStream::connect(addr)).await??; Ok(()) })?;
+                cancel::USER.run(async {
+                    tokio::time::timeout(ms(2000), tokio::net::TcpStream::connect(addr)).await??;
+                    Ok(())
+                })?;
                 return Ok(format!("Порт {port} открыт  ·  внешних TCP: {n}"));
             }
         }
@@ -362,10 +430,18 @@ pub fn telegram() -> Result<String> {
 }
 fn tg_api() -> Result<String> {
     let r: Value = cancel::USER.run(async {
-        Ok(reqwest::Client::builder().user_agent("happy-zapret/2")
-            .no_proxy().timeout(ms(8000)).https_only(true).build()?
+        Ok(reqwest::Client::builder()
+            .user_agent("happy-zapret/2")
+            .no_proxy()
+            .timeout(ms(8000))
+            .https_only(true)
+            .build()?
             .get("https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest")
-            .send().await?.error_for_status()?.json().await?)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     })?;
     let v = r["tag_name"]
         .as_str()
@@ -383,19 +459,8 @@ fn tg_api() -> Result<String> {
         "актуально".into()
     })
 }
-fn tool(path: &str, args: &[&str]) -> Result<String> {
-    let o = hidden(known(&FOLDERID_ProgramFiles).join(path))
-        .current_dir(vault())
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .args(args)
-        .output()?;
-    ensure!(o.status.success(), "Нет доступа к GitHub");
-    Ok(String::from_utf8(o.stdout)?)
-}
 pub fn launch_update(p: &Path, hash: &str) -> Result<()> {
-    verify(&fs::read(p)?, hash)?;
+    let _verified = checked_binary(p, hash)?;
     let v = filever(p);
     ensure!(
         happy_file(p) && newer(&v, VERSION),
@@ -413,140 +478,64 @@ fn stable_tag(tag: &str) -> bool {
 pub fn available(tag: &str) -> Option<String> {
     (stable_tag(tag) && newer(&tag[1..], VERSION)).then(|| tag.to_string())
 }
-const GH: &str = r"GitHub CLI\gh.exe";
 const APP_API: &str = "https://api.github.com/repos/tinipo/happy-zapret/releases";
 const SETUP: &str = "happy-zapret-setup.exe";
-enum Source {
-    Public,
-    Cli,
-    Git,
-}
 
-// Ask the configured Git helper only for this repository. Never persist or log its output.
-fn private_get(path: &str, accept: &str) -> Result<reqwest::blocking::Response> {
-    use std::process::Stdio;
-    let mut git = hidden(known(&FOLDERID_ProgramFiles).join(r"Git\cmd\git.exe"))
-        .current_dir(vault())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .args(["credential", "fill"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    git.stdin
-        .take()
-        .context("Git")?
-        .write_all(b"protocol=https\nhost=github.com\npath=tinipo/happy-zapret.git\n\n")?;
-    let out = git.wait_with_output()?;
-    ensure!(out.status.success(), "Нет доступа к GitHub");
-    let token = std::str::from_utf8(&out.stdout)?
-        .lines()
-        .find_map(|s| s.strip_prefix("password="))
-        .context("Нет доступа к GitHub")?;
-    // Follow the signed asset redirect separately without sending authentication to the CDN.
-    let response = reqwest::blocking::Client::builder()
-        .user_agent("happy-zapret/2")
-        .no_proxy()
-        .timeout(ms(10000))
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(format!("{APP_API}/{path}"))
-        .bearer_auth(token)
-        .header("Accept", accept)
-        .send()?
-        .error_for_status()?;
-    if response.status().is_redirection() {
-        let url = response
-            .headers()
-            .get("location")
-            .context("Нет адреса скачивания")?
-            .to_str()?;
-        return get(url, 90000).map_err(|_| anyhow::anyhow!("Ошибка скачивания с GitHub"));
-    }
-    Ok(response)
-}
-fn app_release() -> Result<(String, Value, Source)> {
-    let (r, source) = match get(&format!("{APP_API}/latest"), 4500) {
-        Ok(r) => (r.json::<Value>()?, Source::Public),
-        Err(e)
-            if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
-                == Some(reqwest::StatusCode::NOT_FOUND) =>
-        {
-            match tool(
-                GH,
-                &[
-                    "api",
-                    "--hostname",
-                    "github.com",
-                    "repos/tinipo/happy-zapret/releases/latest",
-                ],
-            ) {
-                Ok(json) => (serde_json::from_str(&json)?, Source::Cli),
-                Err(_) => (
-                    private_get("latest", "application/vnd.github+json")
-                        .context("Нет доступа к приватному репозиторию")?
-                        .json()?,
-                    Source::Git,
-                ),
-            }
-        }
-        Err(_) => bail!("Не удалось связаться с GitHub"),
-    };
+// Releases are public. A failed anonymous request must never lead to local credential access.
+fn app_release() -> Result<(String, Value)> {
+    let r: Value = get(&format!("{APP_API}/latest"), 4500)
+        .context("Не удалось получить публичный релиз happy zapret")?
+        .json()
+        .context("Некорректный ответ GitHub")?;
     let tag = r["tag_name"].as_str().context("Нет версии")?;
     ensure!(
         stable_tag(tag) && r["draft"] == false && r["prerelease"] == false,
         "Нет стабильной версии"
     );
-    Ok((tag.into(), r, source))
+    Ok((tag.into(), r))
 }
 pub fn latest_app_tag() -> Result<String> {
     Ok(app_release()?.0)
 }
 
-fn download_app(tag: &str, r: &Value, source: Source, d: &Path) -> Result<String> {
-    let asset = r["assets"]
+fn setup_asset<'a>(tag: &str, r: &'a Value) -> Result<(String, &'a str, u64)> {
+    ensure!(stable_tag(tag) && r["tag_name"] == tag, "Релиз изменился");
+    let mut assets = r["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"] == SETUP))
-        .context("Нет установщика")?;
+        .context("Нет списка файлов")?
+        .iter()
+        .filter(|x| x["name"] == SETUP);
+    let asset = assets.next().context("Нет установщика")?;
+    ensure!(
+        assets.next().is_none() && asset["state"] == "uploaded",
+        "Неоднозначный или неполный релиз"
+    );
+    let url = format!("https://github.com/tinipo/happy-zapret/releases/download/{tag}/{SETUP}");
+    ensure!(
+        asset["browser_download_url"].as_str() == Some(url.as_str()),
+        "Неожиданный адрес установщика"
+    );
+    let size = asset["size"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .context("Не указан размер установщика")?;
     let hash = asset["digest"]
         .as_str()
         .and_then(|s| s.strip_prefix("sha256:"))
-        .context("Нет SHA-256")?;
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .context("Нет корректной суммы SHA-256")?;
+    Ok((url, hash, size))
+}
+
+fn download_app(tag: &str, r: &Value, d: &Path) -> Result<String> {
+    let (url, hash, size) = setup_asset(tag, r)?;
+    let bytes = fetch(&url, hash)?;
+    ensure!(
+        bytes.len() as u64 == size,
+        "Размер установщика не совпадает с релизом"
+    );
     let p = d.join(SETUP);
-    match source {
-        Source::Public => atomic(
-            p.clone(),
-            fetch(
-                &format!("https://github.com/tinipo/happy-zapret/releases/download/{tag}/{SETUP}"),
-                hash,
-            )?,
-        )?,
-        Source::Cli => {
-            tool(
-                GH,
-                &[
-                    "release",
-                    "download",
-                    tag,
-                    "--repo",
-                    "github.com/tinipo/happy-zapret",
-                    "--pattern",
-                    SETUP,
-                    "--dir",
-                    d.to_str().context("Путь")?,
-                ],
-            )?;
-        }
-        Source::Git => {
-            let id = asset["id"].as_u64().context("Нет номера файла")?;
-            let data = private_get(&format!("assets/{id}"), "application/octet-stream")?
-                .bytes()
-                .context("Не удалось скачать установщик")?;
-            atomic(p.clone(), data)?;
-        }
-    }
+    atomic(p.clone(), bytes)?;
     report(70, "Проверяю SHA-256 и версию…", "");
     verify(&fs::read(&p)?, hash)?;
     ensure!(
@@ -557,7 +546,7 @@ fn download_app(tag: &str, r: &Value, source: Source, d: &Path) -> Result<String
 }
 pub fn update_app(expected: &str) -> Result<()> {
     report(10, "Проверяю релиз…", "");
-    let (tag, r, source) = app_release()?;
+    let (tag, r) = app_release()?;
     ensure!(
         tag == expected && available(&tag).is_some(),
         "Релиз изменился. Проверьте версию снова."
@@ -566,16 +555,20 @@ pub fn update_app(expected: &str) -> Result<()> {
     let d = env::temp_dir().join(format!("happy-{}", stamp()));
     fs::create_dir(&d)?;
     let result = (|| -> Result<()> {
-        let hash = download_app(&tag, &r, source, &d)?;
+        let hash = download_app(&tag, &r, &d)?;
         report(
             85,
             "Установка и перезапуск · подтвердите запрос Windows",
             "",
         );
-        let status = hidden(d.join(SETUP))
+        let installer = d.join(SETUP);
+        let verified = checked_binary(&installer, &hash)?;
+        let mut child = hidden(installer)
             .current_dir(vault())
             .args(["/apply-update", &hash])
-            .status()?;
+            .spawn()?;
+        drop(verified);
+        let status = child.wait()?;
         ensure!(status.success(), "Обновление отменено или не завершено");
         Ok(())
     })();
@@ -633,21 +626,88 @@ pub fn clear_stage(arg: &str) {
     }
 }
 #[test]
+fn checked_proxy_never_trusts_a_filename_or_missing_metadata() -> Result<()> {
+    use serde_json::json;
+    check_proxy_digest(TG_HASH, || panic!("pinned release must work offline"))?;
+    let digest = "b".repeat(64);
+    let valid = json!({"draft":false,"prerelease":false,"assets":[
+        {"name":TG,"state":"uploaded","digest":format!("sha256:{digest}")}
+    ]});
+    check_proxy_digest(&digest, || Ok(valid.clone()))?;
+    assert!(check_proxy_digest(&"a".repeat(64), || Ok(valid.clone())).is_err());
+    assert!(check_proxy_digest(&digest, || bail!("offline")).is_err());
+    for key in ["name", "state", "digest"] {
+        let mut invalid = valid.clone();
+        invalid["assets"][0][key] = Value::Null;
+        assert!(check_proxy_digest(&digest, || Ok(invalid)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_file_is_read_locked_through_launch() -> Result<()> {
+    let p = env::temp_dir().join(format!("hz-read-lock-{}.tmp", stamp()));
+    fs::write(&p, b"abc")?;
+    assert!(checked_binary(&p, TG_HASH).is_err());
+    let file = checked_binary(&p, &format!("{:x}", Sha256::digest(b"abc")))?;
+    assert!(fs::OpenOptions::new().write(true).open(&p).is_err());
+    assert_eq!(fs::read(&p)?, b"abc");
+    drop(file);
+    fs::remove_file(p)?;
+    Ok(())
+}
+
+#[test]
+fn public_installer_metadata_is_bound_to_the_tag_and_asset() {
+    use serde_json::json;
+    let valid = json!({
+        "tag_name":"v2.5.2", "assets":[{
+            "name":SETUP, "state":"uploaded", "size":3448832,
+            "browser_download_url":"https://github.com/tinipo/happy-zapret/releases/download/v2.5.2/happy-zapret-setup.exe",
+            "digest":format!("sha256:{}", "a".repeat(64))
+        }]
+    });
+    let (_, hash, size) = setup_asset("v2.5.2", &valid).unwrap();
+    assert_eq!((hash.len(), size), (64, 3448832));
+    assert!(setup_asset("v2.5.3", &valid).is_err());
+    for (field, value) in [
+        ("digest", json!("sha256:bad")),
+        ("digest", json!(format!("sha256:{}", "x".repeat(64)))),
+        ("name", json!("other.exe")),
+        ("size", json!(0)),
+        ("state", json!("starter")),
+        (
+            "browser_download_url",
+            json!("https://example.invalid/installer.exe"),
+        ),
+    ] {
+        let mut r = valid.clone();
+        r["assets"][0][field] = value;
+        assert!(setup_asset("v2.5.2", &r).is_err(), "{field}");
+    }
+    let mut dup = valid.clone();
+    dup["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(valid["assets"][0].clone());
+    assert!(setup_asset("v2.5.2", &dup).is_err());
+}
+#[test]
 fn update_guards() {
     assert!(available("v2.2").is_none());
     assert!(available(&format!("v{VERSION}")).is_none());
     assert!(available("v2.3/../setup").is_none());
     assert!(apply_update("bad digest").is_err());
     let r = serde_json::json!({"assets":[{"name":SETUP}]});
-    assert!(download_app("v2.3", &r, Source::Public, Path::new(".")).is_err());
+    assert!(download_app("v2.3", &r, Path::new(".")).is_err());
 }
 #[test]
 #[ignore]
 fn app_asset_live() -> Result<()> {
-    let (tag, r, source) = app_release()?;
+    let (tag, r) = app_release()?;
     let d = env::temp_dir().join(format!("happy-test-{}", stamp()));
     fs::create_dir(&d)?;
-    let result = download_app(&tag, &r, source, &d);
+    let result = download_app(&tag, &r, &d);
     let _ = fs::remove_file(d.join(SETUP));
     let _ = fs::remove_dir(d);
     println!("Verified {tag} {}", result?);
@@ -736,9 +796,13 @@ fn happy_file(p: &Path) -> bool {
     }
 }
 pub fn tg_release() -> Result<String> {
+    tg_release_cached(true)
+}
+pub fn tg_release_cached(allow_cache: bool) -> Result<String> {
     let path = home().join("tg-latest.txt");
     let cached = read(&path);
-    if !cached.is_empty()
+    if allow_cache
+        && !cached.is_empty()
         && fs::metadata(&path)?
             .modified()?
             .elapsed()
@@ -746,7 +810,7 @@ pub fn tg_release() -> Result<String> {
     {
         return Ok(cached);
     }
-    let result = tg_api().or_else(|_| -> Result<String> {
+    fn tg_redirect() -> Result<String> {
         cancelled()?;
         let cl = reqwest::Client::builder()
             .user_agent("happy-zapret/2")
@@ -754,8 +818,12 @@ pub fn tg_release() -> Result<String> {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let r = cancel::USER.run(async {
-            Ok(cl.head("https://github.com/Flowseal/tg-ws-proxy/releases/latest").send().await?)
+            Ok(cl
+                .head("https://github.com/Flowseal/tg-ws-proxy/releases/latest")
+                .send()
+                .await?)
         })?;
+        let r = r.error_for_status()?;
         let tag = r
             .headers()
             .get("location")
@@ -769,13 +837,18 @@ pub fn tg_release() -> Result<String> {
         } else {
             "актуально".into()
         })
+    }
+    let result = tg_api().or_else(|primary| {
+        tg_redirect().with_context(|| {
+            format!("запасная проверка не удалась · основной запрос — {primary:#}")
+        })
     });
     match result {
         Ok(s) => {
             let _ = atomic(path, &s);
             Ok(s)
         }
-        Err(_) if !cached.is_empty() => Ok(format!("{cached} (кэш)")),
+        Err(_) if allow_cache && !cached.is_empty() => Ok(format!("{cached} (кэш)")),
         e => e,
     }
 }

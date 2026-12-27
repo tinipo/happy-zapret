@@ -18,6 +18,7 @@ use windows_sys::Win32::{
 };
 mod cancel;
 mod isolate;
+mod login;
 mod pool;
 mod recovery;
 mod route;
@@ -206,8 +207,17 @@ impl Drop for Handle {
     }
 }
 fn processes(name: &str) -> Vec<(u32, P)> {
+    process_snapshot(name, false).unwrap_or_default()
+}
+
+// A process can exit between taking a Toolhelp snapshot and reading the image.
+// An inaccessible image is never evidence that a different copy is running.
+fn process_snapshot(name: &str, strict: bool) -> Result<Vec<(u32, P)>> {
     unsafe {
         let snap = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        if snap.0 == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).context("нет снимка процессов");
+        }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = size_of::<PROCESSENTRY32W>() as _;
         let mut more = Process32FirstW(snap.0, &mut e);
@@ -221,12 +231,24 @@ fn processes(name: &str) -> Vec<(u32, P)> {
                 ));
                 let mut b = [0; 4096];
                 let mut len = b.len() as u32;
-                QueryFullProcessImageNameW(p.0, 0, b.as_mut_ptr(), &mut len);
-                list.push((e.th32ProcessID, P::from(string(&b))));
+                if p.0.is_null()
+                    || QueryFullProcessImageNameW(p.0, 0, b.as_mut_ptr(), &mut len) == 0
+                {
+                    if strict {
+                        return Err(std::io::Error::last_os_error()).with_context(|| {
+                            format!("не удалось проверить {name} · PID {}", e.th32ProcessID)
+                        });
+                    }
+                    len = 0;
+                }
+                list.push((e.th32ProcessID, P::from(string(&b[..len as usize]))));
             }
             more = Process32NextW(snap.0, &mut e);
         }
-        list
+        if strict && GetLastError() != ERROR_NO_MORE_FILES {
+            return Err(std::io::Error::last_os_error()).context("неполный снимок процессов");
+        }
+        Ok(list)
     }
 }
 fn terminate(pid: u32, path: &Path) -> Result<()> {
@@ -290,9 +312,14 @@ fn short(s: &str) -> &str {
         .trim_end_matches(')')
 }
 fn active(root: &Path) -> Result<Option<u32>> {
-    let list = processes("winws2.exe");
+    let (list, legacy) = recovery::stable_snapshot(|| {
+        Ok((
+            process_snapshot("winws2.exe", true)?,
+            process_snapshot("winws.exe", true)?,
+        ))
+    })?;
     ensure!(
-        list.len() <= 1 && processes("winws.exe").is_empty(),
+        list.len() <= 1 && legacy.is_empty(),
         "Работает другой zapret"
     );
     if let Some((id, p)) = list.first() {
@@ -552,13 +579,37 @@ impl Profile {
         self.complete(&s, grade(&s))
     }
     fn check(&mut self) -> Result<()> {
+        self.check_profile(false)
+    }
+    fn check_profile(&mut self, login: bool) -> Result<()> {
         let a = self.alt.clone();
-        if active(&self.root)?.is_none() {
+        let launch = Instant::now();
+        let started = if active(&self.root)?.is_none() {
             report(3, "Запускаю zapret", "");
-            if self.start(&a).is_err() {
-                cancelled()?;
-                return self.run_search("scan", search::Settings::load().width);
+            self.start(&a).is_ok()
+        } else {
+            true
+        };
+        cancelled()?;
+        if login {
+            if started {
+                log(vault().join("service.log"), &format!(
+                    "автозапуск · процесс профиля подтверждён за {} мс",
+                    launch.elapsed().as_millis()
+                ));
             }
+            login::await_link(network_available, |d| cancel::USER.wait(d), || {
+                report(3, "Ожидаю сеть для проверки", "")
+            })?;
+            cancelled()?;
+        }
+        if !started {
+            if login {
+                let available = online();
+                cancelled()?;
+                ensure!(available, "Сеть недоступна · профиль сохранён");
+            }
+            return self.run_search("scan", search::Settings::load().width);
         }
         for i in 0..2 {
             let s = measure(&a, 5, 4 + 47 * i, 42)?;
@@ -685,7 +736,7 @@ fn run() -> Result<()> {
         p.detect()?;
         report(1, "Проверяю профиль…", "");
         return match arg {
-            "check" => p.transaction(Profile::check),
+            "check" => p.transaction(|p| p.check_profile(true)),
             "scan" => match mode.as_str() {
                 "current" => p.current_only(),
                 "watch" | "accept" => p.transaction(|p| p.watch(mode == "accept")),
