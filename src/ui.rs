@@ -2,6 +2,8 @@ use super::*;
 use draw::*;
 use std::thread::JoinHandle;
 use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
+#[path = "toast_surface.rs"]
+mod toast_surface;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Settings,
@@ -1555,7 +1557,7 @@ pub fn run(mode: &str) -> Result<()> {
             return Ok(());
         }
         let h = create(cls, false);
-        let pop = create("HappyZapret.Toast2", true);
+        let mut pop = create(toast_surface::CLASS, true);
         ensure!(!h.is_null() && !pop.is_null(), "Не удалось создать окно");
         let mut tray_pending = None;
         if !offline && !setup && tray().is_null() {
@@ -1602,7 +1604,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
         let mut main_surface = Surface::default();
-        let mut toast_surface = Surface::default();
+        let mut toast_surface = toast_surface::ToastSurface::default();
         let mut last_toast = None;
         let mut toast_opaque = false;
         let mut painted_notice = None;
@@ -2138,7 +2140,13 @@ pub fn run(mode: &str) -> Result<()> {
                 } else {
                     255
                 };
-                let surface = toast_surface.target(pop, blur, fade);
+                let previous = pop;
+                let surface = toast_surface.target(&mut pop, mini, blur, fade)?;
+                if pop != previous {
+                    // A fresh layered window needs a full frame, even at steady opacity.
+                    last_toast = None;
+                    toast_press = None;
+                }
                 let key = (
                     app.report_id,
                     app.revision,
@@ -2198,6 +2206,7 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                 }
             } else if IsWindowVisible(pop) != 0 {
+                toast_surface.dismiss();
                 last_toast = None;
                 shown = false;
                 toast_canvas = None;

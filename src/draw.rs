@@ -594,6 +594,10 @@ pub struct Surface {
     last: Option<(usize, u8)>,
 }
 impl Surface {
+    // Zero opacity hides the visual but does not restore WS_EX_LAYERED on its parent.
+    pub fn has_backdrop(&self) -> bool {
+        self.backdrop.is_some()
+    }
     pub fn available(&self) -> bool {
         !self.failed
     }
