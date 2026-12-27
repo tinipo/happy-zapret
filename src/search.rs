@@ -144,22 +144,26 @@ pub fn snapshot(name: &str, s: &Series) -> String {
 }
 pub fn tick(publish: impl FnOnce(String)) -> Result<()> {
     if !Settings::load().enabled {
+        support::event("пропуск · выключено в настройках");
         return Ok(());
     }
     cancelled()?;
     let mut p = Profile::load()?;
     let Some(pid) = active(&p.root)? else {
+        support::event("пропуск · профиль остановлен");
         return Ok(());
     };
     let id = isolate::identity(pid)?;
     p.detect()?;
     for attempt in 0..2 {
         let s = routed(&p.alt, 1, -1, 0, 5500, None)?;
+        support::samples(if attempt == 0 { "мониторинг" } else { "повтор" }, &p.alt, &s);
         cancelled()?;
         if active(&p.root)? != Some(pid)
             || isolate::identity(pid)? != id
             || !Settings::load().enabled
         {
+            support::event("пропуск · изменились настройки или процесс");
             return Ok(());
         }
         let bad = unhealthy(&s);
@@ -179,7 +183,10 @@ pub fn tick(publish: impl FnOnce(String)) -> Result<()> {
     }
     if Settings::load().enabled && online() {
         cancelled()?;
+        support::event("проблема подтверждена · поиск альтернатив");
         dispatch("watch")?
+    } else {
+        support::event("поиск пропущен · нет сети или мониторинг отключён");
     }
     cancelled()
 }
@@ -306,8 +313,18 @@ impl Profile {
     fn switch_verified(&mut self, a: &str, previous: Option<&Series>) -> Result<Series> {
         cancelled()?;
         if self.alt != a || active(&self.root)?.is_none() {
-            self.stop()?;
-            self.start(a)?;
+            if previous.is_some() {
+                // Both monitoring modes require a quiet launcher. Prepare it
+                // before disconnecting. A failed trial must roll back rather
+                // than retry the candidate with the original windowed BAT.
+                let launch = isolate::watch_launcher(&self.root, a)?;
+                self.stop()?;
+                self.prepare_start(a)?;
+                self.spawn_profile(&launch)?;
+            } else {
+                self.stop()?;
+                self.start(a)?;
+            }
         }
         self.verify_winner(a, previous)
     }
@@ -523,7 +540,7 @@ impl Profile {
         let opt = Options::load(&self.root)?;
         let mut list = profiles(&self.root);
         let pool = Pool::load(&list);
-        list.retain(|a| a != &self.alt);
+        list.retain(|a| a != &self.alt && isolate::watchable(&self.root, a));
         let preferred = if manual {
             let a = candidate.context("нет актуальной замены")?;
             ensure!(list.contains(&a), "профиль недоступен");

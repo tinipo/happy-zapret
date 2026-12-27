@@ -117,6 +117,7 @@ impl App {
                 "resume" | "self" | "proxyrestart" | "clear_pool" | "install"
             )
         {
+            support::event("операция пропущена · пауза");
             self.status = "Пауза · возобновите zapret в трее".into();
             self.progress = -1;
             self.toast = true;
@@ -125,6 +126,8 @@ impl App {
         }
         if !self.setup && !matches!(job, "self" | "latest" | "clear_pool" | "proxyrestart") {
             if let Err(error) = active(&self.profile.root) {
+                support::event("не удалось определить запущенный профиль");
+                support::failure(&format!("{error:#}"));
                 self.status = format!("Не удалось проверить состояние zapret · {error:#}");
                 self.progress = -1;
                 self.toast = true;
@@ -138,6 +141,7 @@ impl App {
             }
         }
         if let Err(e) = cancel::begin() {
+            support::failure(&format!("{e:#}"));
             self.progress = -1;
             self.status = format!("{e:#}");
             return;
@@ -146,6 +150,8 @@ impl App {
             self.timer = CheckTimer::Running(Instant::now());
         }
         self.job = job.into();
+        self.operation_started = Instant::now();
+        support::job(job);
 
         self.progress = 1;
         self.status = "Подготовка…".into();
@@ -387,8 +393,11 @@ impl App {
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка фоновой операции")));
                 let terminal = std::mem::take(&mut *STATUS.lock().unwrap());
-                match self.finished_result(result, &terminal) {
+                let result = self.finished_result(result, &terminal);
+                support::outcome(&self.job, result.is_ok(), self.operation_started.elapsed());
+                match result {
                     Err(e) => {
+                        support::failure(&format!("{e:#}"));
                         self.progress = -1;
                         self.status = format!("{e:#}");
                         self.recover_after_error();
@@ -398,6 +407,9 @@ impl App {
                         log(home().join("watch.log"), &self.status)
                     }
                     Ok(()) => {
+                        if self.fresh_measurement {
+                            support::samples("проверка", &self.alt, &self.data);
+                        }
                         if let Ok(p) = Profile::load() {
                             self.profile = p;
                             self.version = version(&self.profile.root);
@@ -466,6 +478,7 @@ impl App {
             return Ok(false);
         }
         if self.work.is_some()
+            && !id.starts_with("support-")
             && !matches!(
                 id,
                 "later"
@@ -503,10 +516,12 @@ impl App {
                     "watch-toggle"=>next.enabled = !next.enabled,
                     _=>next.auto = !next.auto,
                 }
-                ensure!(configure_watch(next),"ctrl + alt + L занято или трей недоступен");
-                if let Err(e)=next.save(){configure_watch(self.search);return Err(e)}
+                let ready = configure_watch(next)?;
+                if let Err(e)=next.save(){let _=configure_watch(self.search);return Err(e)}
                 self.search=next;
-                if next.enabled && active(&self.profile.root).ok().flatten().is_some_and(|pid|!isolate::managed(pid)){self.inform("нужен перезапуск zapret","для изоляции профилей","трей → перезапустить zapret · когда будет удобно",8000);}
+                self.watch_ready(ready);
+                self.record_state();
+                if ready && next.enabled && active(&self.profile.root).ok().flatten().is_some_and(|pid|!isolate::managed(pid)){self.inform("нужен перезапуск zapret","для изоляции профилей","трей → перезапустить zapret · когда будет удобно",8000);}
                 if !next.enabled && matches!(self.job.as_str(),"watch"|"accept") {
                     atomic(home().join("cancel"),"1")?;
                     self.accept_queued = false;

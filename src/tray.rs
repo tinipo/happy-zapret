@@ -105,6 +105,9 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
     if msg == 0x8003 {
         return PAUSED as H;
     }
+    if msg == 0x8005 {
+        return (WATCH + 1) as H;
+    }
     if msg == 0x8002 && matches!(w, 0 | 5 | 15 | 30 | 99) {
         KillTimer(h, 42);
         PAUSED = w;
@@ -118,22 +121,32 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         if WATCH == w {
             return 1;
         }
-        if w == 1 && RegisterHotKey(h, 44, 0x4003, 0x4c) == 0 {
-            return 0;
-        }
+        // State 3 preserves a manual preference while another application
+        // owns the shortcut. Retry on the existing minute timer, never swap.
+        let next = if w == 1 && RegisterHotKey(h, 44, 0x4003, 0x4c) == 0 {
+            3
+        } else {
+            w
+        };
         if WATCH == 1 {
             UnregisterHotKey(h, 44);
         }
         KillTimer(h, 43);
-        WATCH = w;
+        WATCH = next;
         if w != 0 && SetTimer(h, 43, 60000, 0) == 0 {
-            if w == 1 {
+            if next == 1 {
                 UnregisterHotKey(h, 44);
             }
             WATCH = 0;
             return 0;
         }
-        return 1;
+        return if next == 3 { 2 } else { 1 };
+    }
+    if msg == 0x113 && w == 43 && WATCH == 3 {
+        if RegisterHotKey(h, 44, 0x4003, 0x4c) == 0 {
+            return 0;
+        }
+        WATCH = 1;
     }
     let arg = match (msg, l) {
         (0x113, _) if w == 43 && WATCH != 0 && PAUSED == 0 => "/monitor",
@@ -146,13 +159,19 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         }
         _ => return DefWindowProcW(h, msg, w, l),
     };
+    // A background timer or a global hotkey is not a request for the foreground.
+    // The shell passes this value to the new process as its first show state.
+    let show = match arg {
+        "/monitor" | "/accept" | "/resume" => 4, // SW_SHOWNOACTIVATE
+        _ => 1,                                  // SW_SHOWNORMAL for deliberate tray interaction
+    };
     ShellExecuteW(
         h,
         core::ptr::null(),
         (&raw const EXE).cast(),
         wide::<16>(arg).as_ptr(),
         core::ptr::null(),
-        1,
+        show,
     );
     0
 }

@@ -47,6 +47,42 @@ const PROGRAM: &str = r#""%BIN%winws2.exe""#;
 fn compatible(s: &str) -> bool {
     s.matches(PROGRAM).count() == 1 && !s.contains("--wf-raw") && s.contains("--wf-tcp-out=")
 }
+// START /MIN still creates a console. START /B shares the BAT's windowless
+// console and keeps the child in its startup job. Only change the launch
+// flag, never a title, profile arguments, or other commands.
+fn quiet_start(script: &str) -> Option<String> {
+    let (before, _) = script.split_once(PROGRAM)?;
+    let prefix = before.rsplit('\n').next()?.trim().trim_start_matches('@');
+    let (start, rest) = prefix.split_once(char::is_whitespace).unwrap_or((prefix, ""));
+    if !start.eq_ignore_ascii_case("start") {
+        return None;
+    }
+    let mut flags = rest.trim();
+    let has_title = flags.starts_with('"');
+    if let Some(quoted) = flags.strip_prefix('"') {
+        flags = quoted.split_once('"')?.1.trim();
+    }
+    let mut result = script.to_owned();
+    match flags.to_ascii_lowercase().as_str() {
+        "/b" => {}
+        "/min" => {
+            let end = before.trim_end().len();
+            result.replace_range(end - flags.len()..end, "/b");
+        }
+        "" => result.insert_str(before.len(), "/b "),
+        _ => return None,
+    }
+    if !has_title {
+        // START treats the first quoted argument as a title, not a path.
+        let pos = result.find(PROGRAM)?;
+        result.insert_str(pos, "\"\" ");
+    }
+    Some(result)
+}
+pub(super) fn watchable(root: &Path, a: &str) -> bool {
+    let s = read(root.join(format!("{a}.bat")));
+    compatible(&s) && quiet_start(&s).is_some()
+}
 pub struct Launcher(pub String, pub Option<P>);
 impl Drop for Launcher {
     fn drop(&mut self) {
@@ -56,18 +92,29 @@ impl Drop for Launcher {
     }
 }
 pub fn launcher(root: &Path, a: &str) -> Result<Launcher> {
+    prepare_launcher(root, a, false)
+}
+pub fn watch_launcher(root: &Path, a: &str) -> Result<Launcher> {
+    prepare_launcher(root, a, true)
+}
+fn prepare_launcher(root: &Path, a: &str, watching: bool) -> Result<Launcher> {
     let s = read(root.join(format!("{a}.bat")));
     if !compatible(&s) || !separate_dynamic_ports() {
+        ensure!(!watching, "профиль не поддерживает фоновую замену");
         return Ok(Launcher(a.into(), None));
     }
+    let quiet = quiet_start(&s);
+    ensure!(!watching || quiet.is_some(), "профиль требует ручного запуска");
     let name = format!("hz-{}", stamp());
     let file = root.join(format!("{name}.bat"));
-    let cmd = s.replace("%~n0", a).replace(
+    let cmd = quiet.unwrap_or(s).replace("%~n0", a).replace(
         PROGRAM,
         &format!("{PROGRAM} --wf-raw-filter=\"{}\"", main_filter()),
     );
-    fs::File::create_new(&file)?.write_all(cmd.as_bytes())?;
-    Ok(Launcher(name, Some(file)))
+    let mut out = fs::File::create_new(&file)?;
+    let launcher = Launcher(name, Some(file));
+    out.write_all(cmd.as_bytes())?;
+    Ok(launcher)
 }
 // A PID can be reused. Pair it with the creation timestamp of the process.
 pub fn identity(pid: u32) -> Result<String> {
@@ -282,6 +329,23 @@ impl Options {
 }
 
 #[test]
+fn quiet_console_flag_is_scoped_to_the_profile_command() {
+    for (old, new) in [
+        ("start \"zapret: %~n0\" /min ", "start \"zapret: %~n0\" /b "),
+        ("  @START \"/min\" /MIN  ", "  @START \"/min\" /b  "),
+        ("start \"\" ", "start \"\" /b "),
+        ("start /b ", "start /b \"\" "),
+        ("start ", "start /b \"\" "),
+    ] {
+        let script = |prefix| format!("start /min other.exe\r\n{prefix}{PROGRAM} --wf-tcp-out=443 --file=/min\r\n");
+        assert_eq!(quiet_start(&script(old)), Some(script(new)));
+    }
+    for prefix in ["echo start /min ", "start /wait ", "rem ", "start \"broken ", ""] {
+        assert!(quiet_start(&format!("{prefix}{PROGRAM} --wf-tcp-out=443")).is_none());
+    }
+}
+
+#[test]
 fn separate_filters() {
     let main = main_filter();
     assert!(!main.contains("not ("));
@@ -355,6 +419,7 @@ fn installed_profiles() -> Result<()> {
     let list = profiles(&p.root);
     ensure!(!list.is_empty());
     for a in &list {
+        ensure!(watchable(&p.root, a), "no background launcher for {a}");
         opt.args(&read(p.root.join(format!("{a}.bat"))), Lane::new(0, 1)?)
             .context(a.clone())?;
     }

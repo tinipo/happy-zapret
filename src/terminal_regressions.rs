@@ -699,7 +699,7 @@ fn monitor_preserves_completed_manual_timer_and_rollback_details() {
 #[test]
 fn clock_redraw_only_changes_its_rectangle_at_all_scales() {
     let a = app();
-    for page in [Main, Settings, Updates, Folders, Setup] {
+    for page in [Main, Settings, Updates, Folders, Setup, Support] {
         assert!(a.has_clock(page));
         for scale in [1., 1.25, 1.5, 2.] {
             let mut c = Canvas::scaled(912, 608, scale);

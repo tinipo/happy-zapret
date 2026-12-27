@@ -5,6 +5,8 @@ use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Settings,
+    #[cfg(feature = "terminal")]
+    Support,
     Compact,
     Main,
     Setup,
@@ -40,10 +42,14 @@ impl Page {
         c
     }
     fn returns_back(self) -> bool {
+        #[cfg(feature = "terminal")]
+        if self == Support { return true; }
         matches!(self, Settings | Updates | Folders | Table | Details | Diag)
     }
     fn size(self) -> (i32, i32) {
         match self {
+            #[cfg(feature = "terminal")]
+            Support => (912, 608),
             Compact => (430, 322),
             Toast => (448, 224),
             Main | Settings | Setup | Updates | Folders | Details | Diag | Table => (912, 608),
@@ -95,6 +101,9 @@ struct App {
     search: search::Settings,
     notice: Option<[String; 3]>,
     accept_queued: bool,
+    watch_paused: bool,
+    watch_failed: bool,
+    operation_started: Instant,
     auto_update: bool,
     auto_pending: bool,
     login: LoginState,
@@ -257,6 +266,9 @@ impl App {
             search: search::Settings::load(),
             notice: None,
             accept_queued: false,
+            watch_paused: false,
+            watch_failed: false,
+            operation_started: Instant::now(),
             auto_update: read(home().join("auto-update.txt")).trim() == "1",
             auto_pending: false,
             login: LoginState::default(),
@@ -803,6 +815,8 @@ impl App {
             }
         }
         match page {
+            #[cfg(feature = "terminal")]
+            Support => self.report_page(c),
             Compact => self.compact_view(c),
             Settings => self.appearance(c),
             Main => {
@@ -935,7 +949,9 @@ impl App {
             }
             Toast => {
                 let (w, h) = Toast.size();
-                c.target(0, 0, w, h, "open");
+                if self.notice.is_none() || self.login.notice {
+                    c.target(0, 0, w, h, "open");
+                }
                 c.icon(16, 6, 25);
                 c.window_button(397, 2, 34, "dismiss");
                 c.fill(18, 39, 412, 1, 77);
@@ -943,7 +959,7 @@ impl App {
                 if let Some([title, line, hint]) = &self.notice {
                     c.t(48, 9, 325, 15, "happy zapret  /  мониторинг");
                     c.text(18, 62, 275, 18, title, 255, false, true, 0);
-                    c.text(18, 101, 275, 16, line, 233, true, false, 0);
+                    self.notice_text(c, line);
                     c.fill(18, 165, 412, 1, 77);
                     c.text(18, 177, 412, 15, hint, 255, false, true, 0);
                     return;
@@ -1394,6 +1410,9 @@ fn stop_tray() {
 const SIGNAL: u32 = WM_APP + 10;
 const REFIT_DISPLAY: u32 = WM_APP + 11;
 unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    if m == WM_MOUSEACTIVATE && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 {
+        return MA_NOACTIVATE as isize;
+    }
     if matches!(m, WM_DPICHANGED | WM_DISPLAYCHANGE) {
         // Refresh the backing bitmap on the GUI thread after the monitor change.
         PostMessageW(h, REFIT_DISPLAY, 0, 0);
@@ -1404,6 +1423,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
         return 0;
     }
     DefWindowProcW(h, m, a, b)
+}
+// The first ShowWindow call can inherit SW_SHOWNORMAL from the launcher.
+// Position and reveal the notification without ever activating it.
+unsafe fn show_toast(h: HWND) -> bool {
+    SetWindowPos(
+        h,
+        HWND_TOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    ) != 0
 }
 unsafe fn create(cls: &str, pop: bool) -> HWND {
     let name = w(cls);
@@ -1471,6 +1500,7 @@ impl Drag {
 }
 pub fn run(mode: &str) -> Result<()> {
     let entered = Instant::now();
+    support::init();
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize as _);
         windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
@@ -1480,6 +1510,7 @@ pub fn run(mode: &str) -> Result<()> {
         let setup = !offline && (!same(&env::current_exe()?, &exe())
             || Profile::load().is_err()
             || read(vault().join("ready")).trim() != sid()?);
+        ensure!(!setup || !tray_background(mode), "фоновый запуск требует исправной установки");
         let mode = if offline { "" } else { mode };
         let cls = if setup {
             "HappyZapret.Setup2"
@@ -1607,6 +1638,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut resume_requested = false;
         let mut slider = None;
         let mut drag = Drag::default();
+        let mut toast_press = None;
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let is_pop = msg.hwnd == pop;
 
@@ -1635,6 +1667,10 @@ pub fn run(mode: &str) -> Result<()> {
                             app.configure_tray()?;
                         } else if t.elapsed() >= ms(3000) {
                             tray_pending = None;
+                            support::event("трей не запустился за 3 с");
+                            if app.search.enabled {
+                                app.configure_tray()?;
+                            }
                             log(home().join("watch.log"), "Трей не готов · проверьте мониторинг");
                         }
                     }
@@ -1802,7 +1838,11 @@ pub fn run(mode: &str) -> Result<()> {
                             canvas.hot.clear();
                             continue;
                         }
-                        if msg.message == WM_LBUTTONUP {
+                        if is_pop && msg.message == WM_LBUTTONDOWN {
+                            toast_press = Some(hit.clone());
+                        }
+                        if msg.message == WM_LBUTTONUP && (!is_pop
+                            || toast_press.take().as_ref() == Some(&hit)) {
                             id = hit.clone()
                         } else if canvas.hot == hit {
                             continue;
@@ -2149,8 +2189,11 @@ pub fn run(mode: &str) -> Result<()> {
                 toast_opaque = fade == 255;
                 last_toast = Some(key);
                 if IsWindowVisible(pop) == 0 {
-                    ShowWindow(pop, SW_SHOWNOACTIVATE);
-                    if app.job == "startup" {
+                    let before = GetForegroundWindow();
+                    let displayed = show_toast(pop);
+                    let after = GetForegroundWindow();
+                    support::toast(displayed, after == pop || after == h, before != after);
+                    if displayed && app.job == "startup" {
                         app.login.mark("окно уведомления показано");
                     }
                 }
@@ -2158,7 +2201,9 @@ pub fn run(mode: &str) -> Result<()> {
                 last_toast = None;
                 shown = false;
                 toast_canvas = None;
-                ShowWindow(pop, SW_HIDE);
+                toast_press = None;
+                SetWindowPos(pop, null_mut(), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
             }
         }
         drop(toast_surface);

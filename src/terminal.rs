@@ -2,6 +2,7 @@
 include!("terminal_tests.rs");
 include!("terminal_interaction.rs");
 include!("terminal_views.rs");
+include!("support_ui.rs");
 
 const PALETTE: [u32; 8] = [
     WHITE, 0x193f1ca, 0x1cefe78, 0x19ed3ff, 0x1c1abff, 0x1ff9bc5, 0x1ff9772, 0x1ffda7c,
@@ -54,6 +55,8 @@ fn latency_bar(
 }
 #[derive(Default)]
 struct Terminal {
+    report_status: String,
+    clear_armed: Option<Instant>,
     enabled: bool,
     offline: bool,
     color: u32,
@@ -206,6 +209,10 @@ impl App {
         if self.terminal.pending.take().is_some() && id == "close" {
             return Ok(true);
         }
+        if id.starts_with("support-") || self.page == Support && id == "close" {
+            self.report_action(id)?;
+            return Ok(true);
+        }
         if id == "error-more" {
             self.terminal.show_error(self.status.clone());
             return Ok(true);
@@ -249,6 +256,7 @@ impl App {
                 cfg.save()?;
             }
             self.search = cfg;
+            self.record_state();
             return Ok(true);
         }
         if let Some(n) = id.strip_prefix("color-") {
@@ -490,6 +498,7 @@ impl App {
             Main => self.terminal_main(c),
             Compact => self.terminal_mini(c),
             Settings => self.terminal_settings(c),
+            Support => self.report_page(c),
             Updates => self.terminal_updates(c),
             Setup => self.terminal_setup(c),
             Folders => self.terminal_folders(c),
@@ -1015,7 +1024,9 @@ impl App {
             );
         }
         c.fill(187, 521, 1, 18, 70);
-        let mode = if !self.search.enabled {
+        let mode = if self.watch_paused {
+            "пауза"
+        } else if !self.search.enabled {
             "выкл"
         } else if self.search.auto {
             "авто"
@@ -1267,8 +1278,16 @@ impl App {
         c.t(34, 506, 75, 14, "поиск");
         self.threads(c, 116, 497);
         if !self.can_blur && self.glass == 0 {
-            c.t(462, 506, 410, 13, "блюр недоступен · используется стекло");
+            c.t(264, 506, 190, 13, "блюр недоступен");
         }
+        let report_label = if support::failed() {
+            "отчёт о работе · ошибка записи →"
+        } else if support::enabled() {
+            "отчёт о работе · вкл →"
+        } else {
+            "отчёт о работе · выкл →"
+        };
+        c.button(462, 490, 416, 38, report_label, "support-open", 0);
         c.rule(34, 545, 844);
         c.link(25, 558, 147, 38, "сбросить вид", "defaults");
         c.primary(752, 558, 126, 37, "готово", "close");
@@ -1428,7 +1447,10 @@ impl App {
         c.link(765, 552, 113, 38, "готово", "close");
     }
     fn terminal_toast(&self, c: &mut Canvas) {
-        c.target(0, 0, 448, 224, "open");
+        // A click intended for a game must not restore the main window.
+        if self.notice.is_none() || self.login.notice {
+            c.target(0, 0, 448, 224, "open");
+        }
         c.icon(17, 7, 23);
         c.t(48, 9, 180, 15, NAME);
         c.window_button(397, 2, 34, "dismiss");
@@ -1436,7 +1458,7 @@ impl App {
         self.graphic(c, Toast);
         if let Some([title, line, hint]) = &self.notice {
             c.text(18, 64, 277, 19, title, 255, false, true, 0);
-            c.text(18, 105, 275, 16, line, 233, true, false, 0);
+            self.notice_text(c, line);
             c.rule(18, 165, 412);
             c.text(18, 178, 412, 15, hint, c.accent, false, true, 0);
         } else {

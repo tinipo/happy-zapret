@@ -26,6 +26,7 @@ mod route;
 mod scaling;
 mod search;
 mod startup;
+mod support;
 use pool::Pool;
 mod bench;
 mod diagnostics;
@@ -431,7 +432,7 @@ impl Profile {
     fn start(&mut self, a: &str) -> Result<()> {
         self.launch_profile(a, true)
     }
-    fn launch_profile(&mut self, a: &str, isolate_main: bool) -> Result<()> {
+    fn prepare_start(&mut self, a: &str) -> Result<()> {
         ensure!(
             profiles(&self.root).iter().any(|x| x == a) && active(&self.root)?.is_none(),
             "Профиль недоступен или zapret уже работает"
@@ -441,6 +442,10 @@ impl Profile {
             guard.check(None)?
         }
         self.alt = a.to_owned();
+        Ok(())
+    }
+    fn launch_profile(&mut self, a: &str, isolate_main: bool) -> Result<()> {
+        self.prepare_start(a)?;
         if isolate_main {
             let attempt = isolate::launcher(&self.root, a).and_then(|launch| {
                 if launch.1.is_none() {
@@ -668,10 +673,16 @@ impl Profile {
         self.transaction(|p| p.run_search(mode, width))
     }
 }
+fn tray_background(mode: &str) -> bool {
+    matches!(mode, "/monitor" | "/accept" | "/resume")
+}
 fn main() {
     if let Err(e) = run() {
         if *FIXED {
             report(-1, &format!("{e:#}"), "")
+        } else if env::args().nth(1).is_some_and(|mode| tray_background(&mode)) {
+            support::failure(&format!("{e:#}"));
+            log(home().join("watch.log"), &format!("фоновая операция · {e:#}"));
         } else {
             alert(&format!("{e:#}"))
         }

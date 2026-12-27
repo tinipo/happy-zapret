@@ -1,14 +1,25 @@
+fn tray_request(h: HWND, message: u32, arg: usize) -> Option<usize> {
+    let mut reply = 0;
+    if h.is_null() || unsafe {
+        SendMessageTimeoutW(h, message, arg, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &mut reply)
+    } == 0 {
+        None
+    } else {
+        Some(reply)
+    }
+}
 pub(crate) fn pause_state() -> usize {
     let t = tray();
     if t.is_null() {
         return 0;
     }
-    unsafe { SendMessageW(t, WM_APP + 3, 0, 0) as usize }
+    // Never start a switch while the tray cannot confirm its pause state.
+    tray_request(t, WM_APP + 3, 0).unwrap_or(99)
 }
 fn set_pause(minutes: usize) -> Result<()> {
     let t = tray();
     ensure!(
-        !t.is_null() && unsafe { SendMessageW(t, WM_APP + 2, minutes, 0) } == 1,
+        tray_request(t, WM_APP + 2, minutes) == Some(1),
         "Таймер недоступен. Возобновите zapret через трей."
     );
     Ok(())
@@ -163,7 +174,9 @@ impl App {
                 w(format!("×{n}")).as_ptr(),
             );
         }
-        let watch = if self.search.enabled {
+        let watch = if self.watch_paused {
+            "пауза"
+        } else if self.search.enabled {
             if self.search.auto {
                 "авто"
             } else {

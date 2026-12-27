@@ -21,16 +21,21 @@ impl LoginState {
 
 impl App {
     fn configure_tray(&mut self) -> Result<()> {
-        if !configure_watch(self.search) && self.search.enabled {
-            self.search.enabled = false;
-            self.search.save()?;
-            self.inform(
-                "мониторинг отключён",
-                "не удалось занять клавиши",
-                "освободите ctrl + alt + L или выберите автозамену",
-                6000,
-            );
+        match configure_watch(self.search) {
+            Ok(ready) => self.watch_ready(ready),
+            Err(e) if self.search.enabled => {
+                // A failed timer must not erase the user's preference.
+                self.watch_paused = true;
+                self.inform(
+                    "мониторинг не запущен",
+                    &e.to_string(),
+                    "откройте приложение снова",
+                    6000,
+                );
+            }
+            _ => {}
         }
+        self.record_state();
         Ok(())
     }
     fn finish_login(&mut self, fetch: impl FnOnce() -> Result<String> + Send + 'static) {

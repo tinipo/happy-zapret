@@ -109,6 +109,10 @@ impl Terminal {
         self.pending = None;
     }
     fn expire(&mut self) -> bool {
+        if self.clear_armed.is_some_and(|t| t.elapsed() >= ms(8000)) {
+            self.clear_armed = None;
+            return true;
+        }
         if self.pending.as_ref().is_some_and(|p| !p.valid()) {
             self.pending = None;
             return true;
@@ -219,7 +223,7 @@ impl App {
     fn has_clock(&self, page: Page) -> bool {
         self.terminal.message.is_none()
             && !self.terminal.zoom
-            && matches!(page, Main | Settings | Updates | Folders | Setup)
+            && matches!(page, Main | Settings | Updates | Folders | Setup | Support)
     }
     fn reveal_step(&self) -> i32 {
         if self.look.motion {
