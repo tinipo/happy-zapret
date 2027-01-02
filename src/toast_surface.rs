@@ -49,16 +49,33 @@ unsafe fn fullscreen_at(popup: HWND) -> bool {
 #[derive(Default)]
 pub(super) struct ToastSurface {
     surface: Surface,
-    glass_until_dismissed: bool,
+    suppress_blur: bool,
 }
 
 impl ToastSurface {
+    pub(super) fn release_on_black(&mut self, popup: HWND) -> bool {
+        if !self.surface.has_backdrop() && self.surface.available() {
+            return false;
+        }
+        self.surface.release_on_black(popup);
+        true
+    }
+
+    pub(super) fn alpha(&self, requested: u32, blur: usize) -> u32 {
+        if blur > 0 && (self.suppress_blur || !self.surface.available()) {
+            255
+        } else {
+            requested
+        }
+    }
+
     pub(super) fn dismiss(&mut self) {
-        self.glass_until_dismissed = false;
+        self.suppress_blur = false;
     }
 
     pub(super) unsafe fn target(
         &mut self,
+        ui: &UiComposition,
         popup: &mut HWND,
         canvas: &Canvas,
         blur: usize,
@@ -66,15 +83,13 @@ impl ToastSurface {
     ) -> Result<HWND> {
         // Check before the first frame and while a blurred toast is visible,
         // in case the user returns to a game during a long notification.
-        if !self.glass_until_dismissed
-            && (blur > 0 || self.surface.has_backdrop())
-            && fullscreen_at(*popup)
+        if !self.suppress_blur && (blur > 0 || self.surface.has_backdrop()) && fullscreen_at(*popup)
         {
-            self.glass_until_dismissed = true;
-            support::event("уведомление · защита фокуса · стекло");
+            self.suppress_blur = true;
+            support::event("уведомление · защита фокуса · без размытия");
         }
-        if !self.glass_until_dismissed {
-            return Ok(self.surface.target(*popup, blur, fade));
+        if !self.suppress_blur {
+            return Ok(self.surface.target(ui, *popup, blur, fade));
         }
         if self.surface.has_backdrop() {
             // A previous desktop toast attached a compositor and a child HWND.
@@ -128,18 +143,22 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive desktop with host backdrop support"]
     fn reused_toast_drops_the_old_host_and_can_blur_again() -> Result<()> {
+        // SAFETY: The test creates and owns the popup on this thread. After
+        // recreation only the replacement HWND is used as a live window.
         unsafe {
-            windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
+            let ui = UiComposition::new();
             let mut popup = create(CLASS, true);
             assert!(!popup.is_null());
             let canvas = Canvas::scaled(448, 224, 1.);
             canvas.place(popup, true);
             let mut toast = ToastSurface::default();
             let old = popup;
-            let child = toast.surface.target(old, 65, 255);
+            let child = toast.surface.target(&ui, old, 65, 255);
             assert!(toast.surface.has_backdrop() && child != old);
-            toast.glass_until_dismissed = true;
-            let target = toast.target(&mut popup, &canvas, 65, 0)?;
+            toast.suppress_blur = true;
+            assert_eq!(toast.alpha(95, 65), 255);
+            assert_eq!(toast.alpha(95, 0), 95);
+            let target = toast.target(&ui, &mut popup, &canvas, 65, 0)?;
             assert_eq!(target, popup);
             assert_ne!(popup, old);
             assert_eq!(IsWindow(old), 0);
@@ -147,12 +166,13 @@ mod tests {
             let flags = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
             assert_eq!(GetWindowLongW(popup, GWL_EXSTYLE) as u32 & flags, flags);
             for fade in [30, 255, 0] {
-                assert_eq!(toast.target(&mut popup, &canvas, 65, fade)?, target);
+                assert_eq!(toast.target(&ui, &mut popup, &canvas, 65, fade)?, target);
                 assert!(!toast.surface.has_backdrop());
             }
             toast.dismiss();
-            assert!(!toast.glass_until_dismissed);
-            let child = toast.surface.target(popup, 65, 255);
+            assert!(!toast.suppress_blur);
+            assert_eq!(toast.alpha(95, 65), 95);
+            let child = toast.surface.target(&ui, popup, 65, 255);
             assert!(toast.surface.has_backdrop() && child != popup);
             drop(toast);
             DestroyWindow(popup);

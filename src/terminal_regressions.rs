@@ -99,7 +99,7 @@ fn wide_columns_rise_from_the_bottom_without_horizontal_motion() {
         latency_bar(&c, 0, 28, 78, 28, 198, step);
         let buf = c.pixels();
         let rows: Vec<_> = buf
-            .chunks_exact(78)
+            .as_chunks::<78>().0.iter()
             .map(|row| {
                 assert!(row.iter().all(|&v| v == row[0]));
                 row[0]
@@ -205,18 +205,18 @@ fn incremental_graphics_match_clean_frames() {
 fn option_and_timer_patches_match_final_frames() {
     let mut a = app();
     a.look.art = 1;
-    a.glass = 1;
+    a.look.background = Background::Blur;
     a.search.width = 4;
-    for scale in [1., 1.25, 1.5, 2.] {
+    for scale in [1., 1.25, 4./3., 1.5, 2.] {
         for (page, zoom, id) in [
-            (Main, false, "threads4"),
+            (Selection, false, "threads4"),
             (Main, true, "art1"),
             (Settings, false, "threads4"),
             (Settings, false, "compact"),
-            (Settings, false, "bg1"),
+            (Settings, false, "bg-blur"),
             (Settings, false, "art1"),
-            (Settings, false, "auto_update"),
-            (Settings, false, "swap-mode"),
+            (Settings, false, "tg_start"),
+            (Settings, false, "monitor"),
             (Compact, false, ""),
         ] {
             a.page = page;
@@ -251,8 +251,8 @@ fn option_and_timer_patches_match_final_frames() {
                     App::draw_clock(c, "27.12 10:40:22");
                 }
             }
-            let x = patch.pixels();
-            let y = fresh.pixels();
+            let x = patch.frame_pixels(a.alpha());
+            let y = fresh.frame_pixels(a.alpha());
             let mismatch = x.iter().zip(&y).position(|(a, b)| a != b);
             assert!(
                 mismatch.is_none(),
@@ -357,7 +357,7 @@ fn newest_visual_preferences_win_without_modifying_existing_files() -> Result<()
     fs::create_dir(&dir)?;
     for (stable, preview) in [
         (LOOK_FILE, "preview-look.txt"),
-        (GLASS_FILE, "preview-glass.txt"),
+        (LEGACY_BACKGROUND, LEGACY_PREVIEW),
         (ACCENT_FILE, "preview-accent.txt"),
     ] {
         let current = dir.join(stable);
@@ -392,7 +392,7 @@ fn release_screens() {
     a.art = None;
     a.auto = true;
     a.auto_update = false;
-    a.glass = 0;
+    a.look.background = Background::Blur;
     a.search = search::Settings {
         width: 2,
         enabled: false,
@@ -440,7 +440,7 @@ fn release_screens() {
         (Setup, "installer"),
     ] {
         if name == "notice" {
-            a.release = Some("v2.6.1".into());
+            a.release = Some("v2.7.1".into());
         } else if page == Setup {
             a.setup = true;
             a.progress = 0;
@@ -583,6 +583,11 @@ fn no_system_actions_in_offline_preview() {
     let mut a = app();
     a.terminal.offline = true;
     for id in [
+        "mode-auto", "mode-manual", "mode-off", "offer-apply", "offer-decline", "start-check",
+        "svc-apply", "svc-game-all", "svc-hosts-undo", "svc-review-hosts", "svc-review-ip", "svc-previous",
+        "zap-notify",
+        "tg-notify",
+        "update-tg",
         "auto",
         "tg_start",
         "auto_update",
@@ -699,7 +704,7 @@ fn monitor_preserves_completed_manual_timer_and_rollback_details() {
 #[test]
 fn clock_redraw_only_changes_its_rectangle_at_all_scales() {
     let a = app();
-    for page in [Main, Settings, Updates, Folders, Setup, Support] {
+    for page in [Main, Settings, Updates, Folders, Setup, Support, Service, Selection, Monitor] {
         assert!(a.has_clock(page));
         for scale in [1., 1.25, 1.5, 2.] {
             let mut c = Canvas::scaled(912, 608, scale);
@@ -736,7 +741,7 @@ fn transitions_settle_and_respect_motion() {
     a.terminal.changing = "threads4".into();
     a.terminal.effect = Some(Instant::now());
     assert_ne!(a.option_label(true, "×4", "threads4"), "[×4]");
-    assert_eq!(a.option_label(true, "блюр", "bg0"), "[блюр]");
+    assert_eq!(a.option_label(true, "блюр", "bg-blur"), "[блюр]");
     let mut c = Canvas::scaled(912, 608, 1.);
     a.reveal = Instant::now();
     a.render(&mut c, Main);
@@ -788,7 +793,7 @@ fn update_rate_limit_shows_http_code_and_request_chain() -> Result<()> {
 fn update_feedback_is_scoped_to_its_component() {
     let mut a = app();
     a.terminal.zap_check = Some(thread::spawn(|| bail!("нет манифеста")));
-    a.terminal.tg_check = Some(thread::spawn(|| Ok("актуально".into())));
+    a.terminal.tg_check = Some(thread::spawn(|| Ok(String::new())));
     let start = Instant::now();
     while a.terminal.tg_check.is_some() || a.terminal.zap_check.is_some() {
         assert!(start.elapsed() < ms(3000));
@@ -803,7 +808,7 @@ fn update_feedback_is_scoped_to_its_component() {
     assert_eq!(a.terminal.tg_status, "актуально");
     let mut c = Canvas::scaled(912, 608, 1.);
     a.render(&mut c, Updates);
-    assert_eq!(c.hit(480, 195), "failure-1");
+    assert_eq!(c.hit(446, 213), "failure-1");
     a.act(null_mut(), "failure-1").unwrap();
     assert!(a
         .terminal

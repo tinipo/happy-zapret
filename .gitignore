@@ -16,6 +16,15 @@ rust-result.txt
 monitor-result.txt
 probe-times.json
 glass.txt
+preview-glass.txt
+appearance.txt
+preview-look.txt
+pool.json
+pool.json.bak
+search.txt
+happy-zapret-report*.txt
+cs2-session.txt
+support.enabled
 mode.txt
 telegram-status.txt
 tg-latest.txt

@@ -54,7 +54,7 @@ fn mem(h: HANDLE) -> [usize; 2] {
         [m.WorkingSetSize, m.PrivateUsage]
     }
 }
-fn measure_stage<T>(
+pub(crate) fn measure_stage<T>(
     file: &mut fs::File,
     width: usize,
     phase: &str,
@@ -152,12 +152,11 @@ fn compare_widths() -> Result<()> {
                      width: usize,
                      phase: &str,
                      id: usize,
-                     list: &[String],
-                     retry: u64|
+                     list: &[String]|
          -> Result<Vec<Series>> {
             ensure!(active(&p.root)?.is_none(), "main profile changed");
             let t = Instant::now();
-            let tests = p.batch(&opt, list, retry)?;
+            let tests = p.batch(&opt, list)?;
             for (slot, (a, s)) in list.iter().zip(&tests).enumerate() {
                 writeln!(
                     f,
@@ -195,15 +194,14 @@ fn compare_widths() -> Result<()> {
             if !reference.is_empty() && width < 4 {
                 continue;
             }
-            let mut history = vec![];
             let mut ranked = vec![];
             measure_stage(&mut out, width, "scan", |f| {
                 for (idx, list) in names.chunks(width).enumerate() {
-                    let tests = batch(f, width, "scan", idx, list, retry_budget(&history))?;
+                    let tests = batch(f, width, "scan", idx, list)?;
                     for (a, s) in list.iter().zip(tests) {
-                        if score(&s) >= 0 {
-                            ranked.push((score(&s), a));
-                            history.push(med(&s[0]).max(med(&s[1])));
+                        let stats = ProfileStats::new(&s);
+                        if stats.score >= 0 {
+                            ranked.push((stats.score, a));
                         } else if width == 1 {
                             bad.push(a.clone());
                         }
@@ -220,16 +218,17 @@ fn compare_widths() -> Result<()> {
                 for (id, (_, a)) in ranked.iter().enumerate() {
                     ensure!(active(&p.root)?.is_none());
                     let t = Instant::now();
-                    let s = opt.test(&p.root, a, route::Lane::new(0, 1)?, 10, 5500)?;
+                    let s = opt.test(&p.root, a, route::Lane::new(0, 1)?, 10)?;
+                    let cost = score(&s);
                     writeln!(
                         f,
                         "row;{width};final;{id};0;{};{};{};{}",
                         short(a),
                         t.elapsed().as_millis(),
-                        score(&s),
+                        cost,
                         row(a, &s)
                     )?;
-                    if score(&s) >= 0 {
+                    if cost >= 0 {
                         count += 1;
                     }
                     if count == 3 {
@@ -258,11 +257,11 @@ fn compare_widths() -> Result<()> {
                             .clone()
                         })
                         .collect::<Vec<_>>();
-                    batch(&mut out, width, phase, 0, &list, 2500)?;
+                    batch(&mut out, width, phase, 0, &list)?;
                 }
             }
             for a in good.iter().take(2).chain(bad.iter().take(2)) {
-                batch(&mut out, 1, "repeat", 0, std::slice::from_ref(a), 2500)?;
+                batch(&mut out, 1, "repeat", 0, std::slice::from_ref(a))?;
             }
         }
         ensure!(active(&p.root)?.is_none());
@@ -305,6 +304,9 @@ fn recovery_lab() -> Result<()> {
         let mut planned = profiles.clone();
         Pool::load(&profiles).select(&mut planned, "scan");
         let baseline = fs::read(vault().join("pool.json"))?;
+        let installed = vault();
+        let initial_id = isolate::identity(initial_pid)?;
+        let managed_before = isolate::managed(initial_pid);
         let initial_title = title(initial_pid);
         writeln!(
             out,
@@ -318,18 +320,113 @@ fn recovery_lab() -> Result<()> {
         p.owned = initial_pid;
         let temp = dir.join("state");
         fs::create_dir(&temp)?;
+        if managed_before {
+            atomic(temp.join("isolated.pid"), &initial_id)?;
+        }
         LAB_STATE.set(temp.clone()).unwrap();
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             let mut ok = 0;
-            // Prepare the primary filter, verify its lifetime, then exercise Wi-Fi mode.
-            p.stop()?;
-            p.start(&original)?;
-            thread::sleep(ms(750));
+            if !managed_before {
+                p.stop()?;
+                p.start(&original)?;
+            }
             let pid = active(&p.root)?.context("primary did not survive")?;
-            writeln!(out, "managed;{pid};{}", isolate::managed(pid))?;
+            writeln!(
+                out,
+                "managed;{pid};{};budget={PROBE_MS}",
+                isolate::managed(pid)
+            )?;
             ensure!(isolate::managed(pid), "main filter did not start");
-            for width in [4, 2, 1] {
-                let mode = if width == 4 { "connected" } else { "scan" };
+            let alt = profiles
+                .iter()
+                .find(|a| short(a) == "ALT7" && *a != &original)
+                .or_else(|| profiles.iter().find(|a| *a != &original))
+                .context("missing alternate")?;
+            // Exercise the underlying manual hotkey handler with a lab-only offer.
+            // Neither user settings nor the installed replacement file is touched.
+            search::Settings {
+                width: 2,
+                enabled: true,
+                auto: false,
+            }
+            .save()?;
+            atomic(
+                search::pending(),
+                format!("{}\n{alt}", isolate::identity(pid)?),
+            )?;
+            let now = Instant::now();
+            let accepted = p.transaction(|p| p.watch(true));
+            writeln!(
+                out,
+                "hotkey;{};{};{accepted:?}",
+                now.elapsed().as_millis(),
+                short(&p.alt)
+            )?;
+            ensure!(
+                active(&p.root)?.is_some_and(isolate::managed),
+                "hotkey lost primary"
+            );
+            if p.alt != original {
+                p.stop()?;
+                p.start(&original)?;
+            }
+            let _ = fs::remove_file(search::pending());
+            let now = Instant::now();
+            let watch = p.transaction(|p| p.watch(false));
+            writeln!(
+                out,
+                "watch;{};{};{watch:?}",
+                now.elapsed().as_millis(),
+                short(&p.alt)
+            )?;
+            ensure!(active(&p.root)?.is_some_and(isolate::managed) && p.alt == original);
+            // Real launch cancellation: the lab marker is raised only when a new
+            // worker PID is visible, before the launch guard commits the child.
+            let before = active(&p.root)?.context("primary missing")?;
+            let now = Instant::now();
+            let (aborted, seen) = thread::scope(|scope| -> Result<_> {
+                let root = p.root.clone();
+                let cancel_file = temp.join("cancel");
+                let watcher = scope.spawn(move || -> Result<_> {
+                    while now.elapsed() < ms(9000) {
+                        if let Ok(Some(pid)) = active(&root) {
+                            if pid != before {
+                                atomic(cancel_file, "1")?;
+                                return Ok(Some(pid));
+                            }
+                        }
+                        thread::sleep(ms(10));
+                    }
+                    Ok(None)
+                });
+                let aborted = p.transaction(|p| {
+                    p.stop()?;
+                    p.start(alt)?;
+                    cancel::USER.wait(ms(1000))
+                });
+                let seen = watcher.join().unwrap()?;
+                Ok((aborted, seen))
+            })?;
+            cancel::begin()?;
+            let restored = active(&p.root)?.context("no primary after cancellation")?;
+            writeln!(
+                out,
+                "cancel;{};before={before};during={seen:?};restored={restored};{};{aborted:?}",
+                now.elapsed().as_millis(),
+                short(&p.alt)
+            )?;
+            ensure!(
+                aborted.is_err()
+                    && seen.is_some()
+                    && seen != Some(restored)
+                    && p.alt == original
+                    && isolate::managed(restored),
+                "cancellation check"
+            );
+            let post = measure(&original, 3, -1, 0)?;
+            writeln!(out, "after_cancel;{}", row(&original, &post))?;
+            for width in [2, 4, 1] {
+                let mode = if width == 2 { "connected" } else { "scan" };
                 atomic(temp.join("pool.json"), &baseline)?;
                 let progress = temp.join("comparison.txt");
                 if progress.exists() {
@@ -337,11 +434,14 @@ fn recovery_lab() -> Result<()> {
                 }
                 let t = Instant::now();
                 writeln!(out, "start;{width};{mode};{}", short(&p.alt))?;
-                let outcome = p.scan_width(mode, width);
+                let outcome = measure_stage(&mut out, width, mode, |_| p.scan_width(mode, width));
                 let elapsed = t.elapsed().as_millis();
                 let text = read(&progress);
                 let count = text.lines().filter(|l| !parse(l)[0].is_empty()).count();
-                let good = text.lines().filter(|l| score(&parse(l)) >= 0).count();
+                let good = text
+                    .lines()
+                    .filter(|l| ProfileStats::new(&parse(l)).critical_ok())
+                    .count();
                 writeln!(
                     out,
                     "result;{width};{elapsed};{count};{good};{};{outcome:?}",
@@ -368,14 +468,35 @@ fn recovery_lab() -> Result<()> {
             Ok(())
         }));
         let restore = (|| -> Result<()> {
+            p.guard = None;
+            let _ = cancel::begin();
             if let Some(pid) = active(&p.root)? {
                 ensure!(pid == p.owned, "external process changed");
-                p.stop()?;
+                if p.alt != original || isolate::managed(pid) != managed_before {
+                    p.stop()?;
+                }
             }
-            p.launch_profile(&original, false)?;
+            if active(&p.root)?.is_none() {
+                p.launch_profile(&original, managed_before)?;
+            }
             thread::sleep(ms(600));
             ensure!(active(&p.root)? == Some(p.owned));
-            writeln!(out, "restored;{};{}", short(&p.alt), p.owned)?;
+            let id = isolate::identity(p.owned)?;
+            if managed_before {
+                ensure!(isolate::managed(p.owned), "primary filter missing");
+                if id != initial_id {
+                    atomic(installed.join("isolated.pid"), &id)?;
+                }
+            }
+            writeln!(
+                out,
+                "restored;{};{};managed={}",
+                short(&p.alt),
+                p.owned,
+                managed_before
+            )?;
+            let s = measure(&original, 5, -1, 0)?;
+            writeln!(out, "final;{}", row(&original, &s))?;
             Ok(())
         })();
         restore.context("restore original")?;

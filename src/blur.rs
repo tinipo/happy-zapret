@@ -36,10 +36,14 @@ impl IGraphicsEffectD2D1Interop_Impl for Gaussian_Impl {
         if index.is_null()
             || mapping.is_null()
             || name.is_null()
+            // SAFETY: D2D supplies a NUL-terminated property name for this
+            // callback. The null check short-circuits before reading it.
             || unsafe { name.as_wide() != windows_core::w!("StandardDeviation").as_wide() }
         {
             return Err(E_INVALIDARG.into());
         }
+        // SAFETY: both non-null output pointers are writable for the
+        // duration of the D2D property mapping callback.
         unsafe {
             *index = 0;
             *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
@@ -82,6 +86,7 @@ pub(super) fn create(
     brush.SetSourceParameter(&input, source)?;
     Ok(brush)
 }
+
 pub(super) fn apply(brush: &CompositionEffectBrush, strength: usize) -> Result<()> {
     let sigma = strength.saturating_sub(30) as f32 * 0.45;
     brush

@@ -18,6 +18,7 @@ use windows_sys::Win32::{
 };
 mod cancel;
 mod isolate;
+mod job_gate;
 mod login;
 mod pool;
 mod recovery;
@@ -35,6 +36,12 @@ mod setup;
 use setup::*;
 mod net;
 use net::*;
+#[cfg(feature = "terminal")]
+mod hosts_review;
+#[cfg(feature = "terminal")]
+mod service_lists;
+#[cfg(feature = "terminal")]
+mod service_ui_ops;
 mod ui;
 const NAME: &str = "happy zapret";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -43,20 +50,52 @@ fn w(t: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     t.as_ref().encode_wide().chain([0]).collect()
 }
 fn string(a: &[u16]) -> String {
-    String::from_utf16_lossy(a.split(|i| *i == 0).next().unwrap())
+    String::from_utf16_lossy(a.split(|i| *i == 0).next().unwrap_or_default())
 }
-fn known(id: &windows_sys::core::GUID) -> P {
+fn known(id: &windows_sys::core::GUID) -> Result<P> {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the shell owns the UTF-16 buffer until we copy it. Its return
+    // value is initialized to null and must be freed even on a failed lookup.
     unsafe {
         let mut p = null_mut();
-        assert_eq!(SHGetKnownFolderPath(id, 0, null_mut(), &mut p), 0);
-        let mut n = 0;
-        while *p.add(n) != 0 {
-            n += 1
+        let hr = SHGetKnownFolderPath(id, 0, null_mut(), &mut p);
+        if hr < 0 || p.is_null() {
+            CoTaskMemFree(p.cast());
+            bail!("Windows не вернула путь к папке (0x{hr:08X})");
         }
-        let s = string(std::slice::from_raw_parts(p, n));
+        let s = std::ffi::OsString::from_wide(windows_core::PCWSTR::from_raw(p).as_wide());
         CoTaskMemFree(p.cast());
-        P::from(s)
+        let path = P::from(s);
+        ensure!(path.is_absolute(), "Windows вернула неполный путь к папке");
+        Ok(path)
     }
+}
+struct SystemPaths {
+    vault: P,
+    home: P,
+    system: P,
+}
+static PATHS: LazyLock<Result<SystemPaths>> = LazyLock::new(|| {
+    Ok(SystemPaths {
+        vault: known(&FOLDERID_ProgramFiles)
+            .context("Недоступна папка Program Files")?
+            .join(NAME),
+        home: known(&FOLDERID_LocalAppData)
+            .context("Недоступна папка LocalAppData")?
+            .join("Zapret Watch"),
+        system: known(&FOLDERID_System).context("Недоступна системная папка Windows")?,
+    })
+});
+fn paths() -> &'static SystemPaths {
+    // main checks this immutable result before starting any work or logging.
+    PATHS.as_ref().unwrap_or_else(|_| std::process::exit(1))
+}
+#[test]
+fn missing_windows_folder_does_not_fall_back_to_the_working_directory() {
+    assert!(known(&windows_sys::core::GUID::from_u128(0)).is_err());
+    assert!(
+        paths().home.is_absolute() && paths().vault.is_absolute() && paths().system.is_absolute()
+    );
 }
 #[cfg(test)]
 static LAB_STATE: std::sync::OnceLock<P> = std::sync::OnceLock::new();
@@ -65,16 +104,20 @@ fn vault() -> P {
     if let Some(dir) = LAB_STATE.get() {
         return dir.clone();
     }
-    known(&FOLDERID_ProgramFiles).join(NAME)
+    paths().vault.clone()
 }
 fn exe() -> P {
     vault().join("happy zapret.exe")
 }
 fn home() -> P {
-    known(&FOLDERID_LocalAppData).join("Zapret Watch")
+    #[cfg(test)]
+    if let Some(dir) = LAB_STATE.get() {
+        return dir.clone();
+    }
+    paths().home.clone()
 }
 fn sys(s: &str) -> P {
-    known(&FOLDERID_System).join(s)
+    paths().system.join(s)
 }
 fn hidden(path: impl AsRef<Path>) -> Command {
     let mut c = Command::new(path.as_ref());
@@ -84,7 +127,7 @@ fn hidden(path: impl AsRef<Path>) -> Command {
 fn stamp() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_nanos()
 }
 fn ms(n: u64) -> Duration {
@@ -92,6 +135,7 @@ fn ms(n: u64) -> Duration {
 }
 fn clock() -> String {
     let mut t = SYSTEMTIME::default();
+    // SAFETY: t is writable and the function returns before the borrow ends.
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     format!(
         "{:02}.{:02} {:02}:{:02}:{:02}",
@@ -103,30 +147,95 @@ fn read(p: impl AsRef<Path>) -> String {
         .trim_start_matches('\u{feff}')
         .to_owned()
 }
-fn atomic(p: P, s: impl AsRef<[u8]>) -> Result<()> {
-    let f = p.with_extension(format!("{}.tmp", stamp()));
-    let mut out = fs::File::create_new(&f)?;
-    out.write_all(s.as_ref())?;
-    drop(out);
-    // A reader without FILE_SHARE_DELETE can transiently block replacement on Windows.
-    for delay in [10, 20, 40, 80, 160, 320, 640, 0] {
-        match fs::rename(&f, &p) {
-            Ok(()) => return Ok(()),
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && delay != 0 => {
-                thread::sleep(ms(delay))
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&f);
-                return Err(e.into());
+// Acquire cleanup ownership only after create_new succeeds. Never unlink
+// another writer's file on a name collision, including failed installations.
+pub(crate) struct TemporaryFile(P);
+impl TemporaryFile {
+    fn create(path: P, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<Self> {
+        let mut file = fs::File::create_new(&path)?;
+        let temp = Self(path);
+        let result = write(&mut file);
+        drop(file);
+        result?;
+        Ok(temp)
+    }
+    fn staged(path: &Path, data: impl AsRef<[u8]>) -> Result<Self> {
+        let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), stamp()));
+        Self::create(tmp, |f| f.write_all(data.as_ref()))
+    }
+    fn publish(mut self, dest: &Path) -> Result<()> {
+        self.try_publish(dest)
+    }
+    fn try_publish(&mut self, dest: &Path) -> Result<()> {
+        // A reader can transiently block replacement on Windows.
+        for delay in [10, 20, 40, 80, 160, 320, 640, 0] {
+            match fs::rename(&self.0, dest) {
+                Ok(()) => {
+                    self.0.clear();
+                    return Ok(());
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && delay != 0 => {
+                    thread::sleep(ms(delay))
+                }
+                Err(e) => return Err(e.into()),
             }
         }
+        unreachable!()
     }
-    unreachable!()
+}
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            for delay in [10, 30, 80] {
+                match fs::remove_file(&self.0) {
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                        thread::sleep(ms(delay));
+                    }
+                    _ => return,
+                }
+            }
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+fn atomic(p: P, s: impl AsRef<[u8]>) -> Result<()> {
+    TemporaryFile::staged(&p, s)?.publish(&p)
 }
 fn log(p: P, s: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{}  {s}", clock());
+    // Keep one previous log. Rotation is best effort if a reader holds it
+    // open. Never truncate a file in place or follow a reparse point.
+    let _ = append_log(&p, s, 4 * 1024 * 1024);
+}
+fn append_log(p: &Path, s: &str, limit: u64) -> std::io::Result<()> {
+    let entry = format!("{}  {s}\n", clock());
+    if let Ok(meta) = fs::symlink_metadata(p) {
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        if meta.len().saturating_add(entry.len() as u64) > limit {
+            let previous = p.with_extension("log.previous");
+            let _ = fs::rename(p, previous);
+        }
     }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)?
+        .write_all(entry.as_bytes())
+}
+#[test]
+fn log_rotation_keeps_the_last_complete_file() -> Result<()> {
+    let dir = env::temp_dir().join(format!("hz-log-{}", stamp()));
+    fs::create_dir(&dir)?;
+    let file = dir.join("watch.log");
+    for msg in ["first", "second", "третий"] {
+        append_log(&file, msg, 32)?;
+    }
+    assert!(read(&file).ends_with("третий\n"));
+    assert!(read(dir.join("watch.log.previous")).ends_with("second\n"));
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 fn caption(s: &str) -> String {
     // Keep literal profile names (including compound names), paths and URLs intact.
@@ -135,16 +244,17 @@ fn caption(s: &str) -> String {
     }
     let mut result = String::with_capacity(s.len());
     let mut rest = s;
-    while !rest.is_empty() {
+    while let Some(first) = rest.chars().next() {
         let mut len = 0;
         if rest.starts_with(['A', 'E', 'F', 'S', 'G']) {
             for (i, c) in rest.char_indices() {
                 if !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ') {
                     break;
                 }
-                let word = &rest[..i + 1];
-                if profile_id(word) && !rest[i + 1..].starts_with(char::is_alphanumeric) {
-                    len = i + 1;
+                let end = i.saturating_add(c.len_utf8());
+                let (word, suffix) = rest.split_at(end);
+                if profile_id(word) && !suffix.starts_with(char::is_alphanumeric) {
+                    len = end;
                 }
                 if i >= 40 {
                     break;
@@ -155,9 +265,8 @@ fn caption(s: &str) -> String {
             result.push_str(&rest[..len]);
             rest = &rest[len..];
         } else {
-            let c = rest.chars().next().unwrap();
-            result.extend(c.to_lowercase());
-            rest = &rest[c.len_utf8()..];
+            result.extend(first.to_lowercase());
+            rest = &rest[first.len_utf8()..];
         }
     }
     if result.contains("ctrl + alt + l") {
@@ -175,6 +284,7 @@ fn captions() {
     assert_eq!(caption("Проверить ALT12?"), "проверить ALT12?");
 }
 fn ask(s: &str) -> bool {
+    // SAFETY: both UTF-16 strings remain terminated and live for this modal call.
     unsafe {
         MessageBoxW(
             null_mut(),
@@ -185,6 +295,7 @@ fn ask(s: &str) -> bool {
     }
 }
 fn alert(s: &str) {
+    // SAFETY: the dialog uses no owner and does not retain these UTF-16 pointers.
     unsafe {
         MessageBoxW(
             null_mut(),
@@ -200,6 +311,7 @@ fn same(a: &Path, b: &Path) -> bool {
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: Handle owns one closeable kernel handle or a failure sentinel.
         unsafe {
             if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 CloseHandle(self.0);
@@ -214,13 +326,15 @@ fn processes(name: &str) -> Vec<(u32, P)> {
 // A process can exit between taking a Toolhelp snapshot and reading the image.
 // An inaccessible image is never evidence that a different copy is running.
 fn process_snapshot(name: &str, strict: bool) -> Result<Vec<(u32, P)>> {
+    // SAFETY: Toolhelp receives a sized, fully initialized record. All handles
+    // live through the synchronous calls, and len is the UTF-16 buffer capacity.
     unsafe {
         let snap = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
         if snap.0 == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error()).context("нет снимка процессов");
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = size_of::<PROCESSENTRY32W>() as _;
+        e.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>())?;
         let mut more = Process32FirstW(snap.0, &mut e);
         let mut list = vec![];
         while more != 0 {
@@ -231,7 +345,7 @@ fn process_snapshot(name: &str, strict: bool) -> Result<Vec<(u32, P)>> {
                     e.th32ProcessID,
                 ));
                 let mut b = [0; 4096];
-                let mut len = b.len() as u32;
+                let mut len = u32::try_from(b.len())?;
                 if p.0.is_null()
                     || QueryFullProcessImageNameW(p.0, 0, b.as_mut_ptr(), &mut len) == 0
                 {
@@ -242,7 +356,10 @@ fn process_snapshot(name: &str, strict: bool) -> Result<Vec<(u32, P)>> {
                     }
                     len = 0;
                 }
-                list.push((e.th32ProcessID, P::from(string(&b[..len as usize]))));
+                let path = b
+                    .get(..len as usize)
+                    .context("Слишком длинный путь процесса")?;
+                list.push((e.th32ProcessID, P::from(string(path))));
             }
             more = Process32NextW(snap.0, &mut e);
         }
@@ -256,17 +373,23 @@ fn terminate(pid: u32, path: &Path) -> Result<()> {
     terminate_known(pid, path, None)
 }
 fn terminate_known(pid: u32, path: &Path, identity: Option<&str>) -> Result<()> {
+    // SAFETY: path lookup, identity check, termination and wait all use the
+    // same owned process handle. The query gets the exact UTF-16 capacity.
     unsafe {
         let h = Handle(OpenProcess(
             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | 0x100000,
             0,
             pid,
         ));
+        if h.0.is_null() {
+            return Err(std::io::Error::last_os_error()).context("Не удалось открыть процесс");
+        }
         let mut b = [0; 4096];
-        let mut n = 4096;
+        let mut n = u32::try_from(b.len())?;
         ensure!(
             QueryFullProcessImageNameW(h.0, 0, b.as_mut_ptr(), &mut n) != 0
-                && same(&P::from(string(&b)), path),
+                && b.get(..n as usize)
+                    .is_some_and(|s| same(&P::from(string(s)), path)),
             "Процесс изменился"
         );
         if let Some(expected) = identity {
@@ -284,6 +407,7 @@ fn terminate_known(pid: u32, path: &Path, identity: Option<&str>) -> Result<()> 
 }
 fn title(pid: u32) -> String {
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+        // SAFETY: EnumWindows forwards the pointer to our live pair synchronously.
         let (pid, s) = &mut *(l as *mut (u32, String));
         let mut p = 0;
         GetWindowThreadProcessId(h, &mut p);
@@ -299,6 +423,8 @@ fn title(pid: u32) -> String {
         1
     }
     let mut pair = (pid, String::new());
+    // SAFETY: the callback borrows pair only while EnumWindows runs and
+    // neither stores nor frees the pointer.
     unsafe {
         EnumWindows(Some(cb), &mut pair as *mut _ as _);
     }
@@ -339,6 +465,27 @@ fn cancelled() -> Result<()> {
 
 static FIXED: LazyLock<bool> = LazyLock::new(|| env::args().nth(1).as_deref() == Some("/fixed"));
 static STATUS: Mutex<String> = Mutex::new(String::new());
+// These channels hold replaceable UI snapshots only. Drop a stale snapshot
+// after an interrupted writer. Never use this for stateful transaction locks.
+fn mailbox<T: Default>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(|e| {
+        let mut state = e.into_inner();
+        *state = T::default();
+        slot.clear_poison();
+        state
+    })
+}
+#[test]
+fn broken_ui_channel_accepts_the_next_complete_message() {
+    let slot = Mutex::new(String::from("partial"));
+    let _ = std::panic::catch_unwind(|| {
+        let _held = slot.lock().unwrap();
+        panic!("channel test")
+    });
+    assert!(mailbox(&slot).is_empty());
+    *mailbox(&slot) = "ready".into();
+    assert_eq!(*mailbox(&slot), "ready");
+}
 fn report(n: i32, msg: &str, row: &str) {
     let msg = msg.replace(['\r', '\n'], " ");
     let out = format!("{n}\n{msg}\n{row}\n{}", clock());
@@ -358,7 +505,7 @@ fn report(n: i32, msg: &str, row: &str) {
         if !cfg!(test) {
             log(home().join("watch.log"), &msg);
         }
-        *STATUS.lock().unwrap() = out;
+        *mailbox(&STATUS) = out;
     }
 }
 #[derive(Clone, Default)]
@@ -378,12 +525,13 @@ impl Profile {
             root.starts_with(vault())
                 && root
                     .components()
-                    .all(|c| c != std::path::Component::ParentDir)
-                && valid(&root)
-                && profiles(&root).contains(&alt),
+                    .all(|c| c != std::path::Component::ParentDir),
             "Проверьте папку zapret"
         );
-        safe(&root)?;
+        ensure!(
+            validated_profiles(&root)?.contains(&alt),
+            "Выбранный профиль отсутствует"
+        );
         Ok(Self {
             root,
             alt,
@@ -551,6 +699,9 @@ impl Profile {
         }
         cmd.commit()?;
         self.owned = pid;
+        if launch.1.is_none() {
+            let _ = atomic(vault().join("started.pid"), &identity);
+        }
         if let Some(guard) = &mut self.guard {
             guard.touched = true;
             guard.expected = Some(identity);
@@ -581,67 +732,88 @@ impl Profile {
             active(&self.root)? == Some(pid) && isolate::identity(pid)? == id,
             "профиль изменился во время проверки"
         );
+        search::review_offer(&id, &s);
         self.complete(&s, grade(&s))
     }
-    fn check(&mut self) -> Result<()> {
-        self.check_profile(false)
-    }
-    fn check_profile(&mut self, login: bool) -> Result<()> {
+    fn login(&mut self) -> Result<()> {
         let a = self.alt.clone();
         let launch = Instant::now();
-        let started = if active(&self.root)?.is_none() {
-            report(3, "Запускаю zapret", "");
-            self.start(&a).is_ok()
-        } else {
-            true
-        };
-        cancelled()?;
-        if login {
-            if started {
-                log(vault().join("service.log"), &format!(
+        let mut expected = None;
+        // Commit a successful start before checking the network. A later
+        // failed scan must restore that profile, not the pre-login idle state.
+        let start = self.transaction(|p| {
+            if active(&p.root)?.is_none() {
+                report(3, "Запускаю сохранённый профиль", "");
+                p.start(&a)?;
+            }
+            let pid = active(&p.root)?.context("профиль остановлен при запуске")?;
+            let id = isolate::identity(pid)?;
+            p.guard
+                .as_ref()
+                .context("нет состояния запуска")?
+                .check(Some(&id))?;
+            expected = Some(id);
+            Ok(())
+        });
+        match start {
+            Ok(()) => log(
+                vault().join("service.log"),
+                &format!(
                     "автозапуск · процесс профиля подтверждён за {} мс",
                     launch.elapsed().as_millis()
-                ));
+                ),
+            ),
+            Err(e) if e.is::<isolate::StartupFailure>() && active(&self.root)?.is_none() => {
+                log(vault().join("service.log"), &format!("автозапуск · {e:#}"));
             }
-            login::await_link(network_available, |d| cancel::USER.wait(d), || {
-                report(3, "Ожидаю сеть для проверки", "")
-            })?;
-            cancelled()?;
-        }
-        if !started {
-            if login {
+            Err(e) => return Err(e),
+        };
+        cancelled()?;
+        login::await_link(
+            network_available,
+            |d| cancel::USER.wait(d),
+            || report(3, "Ожидаю сеть для проверки", ""),
+        )?;
+        self.transaction(|p| {
+            let current = p.guard.as_ref().and_then(|g| g.expected.as_ref());
+            if current.is_none() {
                 let available = online();
                 cancelled()?;
                 ensure!(available, "Сеть недоступна · профиль сохранён");
+                report(3, "Профиль не запустился · начинаю подбор", "");
+                return p.recover_startup(search::Settings::load().width);
             }
-            return self.run_search("scan", search::Settings::load().width);
-        }
-        for i in 0..2 {
-            let s = measure(&a, 5, 4 + 47 * i, 42)?;
-            if score(&s) >= 0
-                && active(&self.root)?.is_some()
-                && (i == 1 || s[3..5].iter().all(|v| !v.contains(&-1)))
-            {
-                return self.complete(
-                    &s,
-                    if s[3..5].iter().any(|v| v.contains(&-1)) {
-                        "Сбои CDN · см. детали"
-                    } else if s[2].contains(&-1) {
-                        "Сбои Cloudflare"
-                    } else {
-                        "Все тесты пройдены"
-                    },
+            ensure!(current == expected.as_ref(), "профиль изменён извне");
+            p.check()
+        })
+    }
+    fn check(&mut self) -> Result<()> {
+        let pid = active(&self.root)?.context("профиль остановлен")?;
+        let identity = isolate::identity(pid)?;
+        let result = login::verify(
+            |base| {
+                let s = measure(&self.alt, 5, base, 42)?;
+                cancelled()?;
+                ensure!(
+                    active(&self.root)? == Some(pid) && isolate::identity(pid)? == identity,
+                    "профиль изменился во время проверки"
                 );
-            }
-            if i == 0 {
+                Ok(s)
+            },
+            || {
                 report(48, "Ошибка подключения · повторяю проверку", "");
-                cancel::USER.wait(ms(2200))?;
-            }
+                cancel::USER.wait(ms(2200))
+            },
+            || {
+                let available = online();
+                cancelled()?;
+                Ok(available)
+            },
+        )?;
+        if let Some(s) = result {
+            return self.complete(&s, "Все тесты пройдены");
         }
-        let available = online();
-        cancelled()?;
-        ensure!(available, "Сеть недоступна · профиль сохранён");
-        report(3, "Ошибка · начинаю подбор профиля", "");
+        report(3, "Сбой повторился · начинаю подбор профиля", "");
         self.run_search("scan", search::Settings::load().width)
     }
     fn control(&mut self, mode: &str) -> Result<()> {
@@ -677,12 +849,32 @@ fn tray_background(mode: &str) -> bool {
     matches!(mode, "/monitor" | "/accept" | "/resume")
 }
 fn main() {
+    if let Err(e) = PATHS.as_ref() {
+        if !*FIXED
+            && !env::args()
+                .nth(1)
+                .is_some_and(|mode| tray_background(&mode))
+        {
+            alert(&format!("{e:#}"));
+        }
+        std::process::exit(1);
+    }
     if let Err(e) = run() {
         if *FIXED {
-            report(-1, &format!("{e:#}"), "")
-        } else if env::args().nth(1).is_some_and(|mode| tray_background(&mode)) {
+            // Errors before acquiring the job lock cannot own result.txt.
+            log(
+                vault().join("service.log"),
+                &format!("фоновая задача · {e:#}"),
+            );
+        } else if env::args()
+            .nth(1)
+            .is_some_and(|mode| tray_background(&mode))
+        {
             support::failure(&format!("{e:#}"));
-            log(home().join("watch.log"), &format!("фоновая операция · {e:#}"));
+            log(
+                home().join("watch.log"),
+                &format!("фоновая операция · {e:#}"),
+            );
         } else {
             alert(&format!("{e:#}"))
         }
@@ -697,67 +889,37 @@ fn run() -> Result<()> {
         return apply_update(arg);
     }
     if mode == "/setup" || mode == "/fixed" {
-        ensure!(
-            unsafe { IsUserAnAdmin() } != 0,
-            "Нужны права администратора"
-        );
+        // SAFETY: IsUserAnAdmin reads the calling token and takes no pointers.
+        let elevated = unsafe { IsUserAnAdmin() } != 0;
+        ensure!(elevated, "Нужны права администратора");
         env::set_var(
             "PATH",
             env::join_paths([
                 sys(""),
-                known(&FOLDERID_Windows),
+                known(&FOLDERID_Windows)?,
                 sys(r"WindowsPowerShell\v1.0"),
             ])?,
         );
-        let gate = Handle(unsafe {
-            CreateMutexW(
-                null(),
-                0,
-                w(format!(r"Local\HappyZapretJob-{}", sid()?)).as_ptr(),
-            )
+        let id = sid()?;
+        let wait = if mode == "/setup" { 240000 } else { 0 };
+        return job_gate::exclusive(&job_gate::name(&id), wait, || {
+            if mode == "/setup" {
+                return install(arg);
+            }
+            ensure!(
+                same(&env::current_exe()?, &exe()) && read(vault().join("ready")).trim() == id,
+                "Установка недоступна"
+            );
+            #[cfg(feature = "terminal")]
+            if arg == "service-ui" {
+                return service_ui_ops::execute(args.get(3..).context("Нет параметров задачи")?);
+            }
+            let result = cancel::worker(|| run_fixed(arg, &args));
+            if let Err(e) = &result {
+                report(-1, &format!("{e:#}"), "");
+            }
+            result
         });
-        ensure!(
-            matches!(
-                unsafe { WaitForSingleObject(gate.0, if mode == "/setup" { 240000 } else { 0 }) },
-                0 | 128
-            ),
-            "Уже идёт проверка"
-        );
-        if mode == "/setup" {
-            return install(arg);
-        }
-        ensure!(
-            same(&env::current_exe()?, &exe()) && read(vault().join("ready")).trim() == sid()?,
-            "Установка недоступна"
-        );
-        let mode = if arg == "scan" {
-            read(home().join("mode.txt"))
-        } else {
-            String::new()
-        };
-        if !matches!(mode.as_str(), "watch" | "accept") {
-            let _ = fs::remove_file(search::pending());
-        }
-        if mode == "clear_pool" {
-            Pool::default().save()?;
-            report(100, "пул очищен", "");
-            return Ok(());
-        }
-        let mut p = Profile::load()?;
-        p.detect()?;
-        report(1, "Проверяю профиль…", "");
-        return match arg {
-            "check" => p.transaction(|p| p.check_profile(true)),
-            "scan" => match mode.as_str() {
-                "current" => p.current_only(),
-                "watch" | "accept" => p.transaction(|p| p.watch(mode == "accept")),
-                "pause" | "restart" | "resume" => p.transaction(|p| p.control(&mode)),
-                _ => p.scan(&mode),
-            },
-            "update" => update(&mut p),
-            "import" => import(&mut p, args.get(3).context("Укажите папку")?),
-            _ => bail!("Неизвестная задача"),
-        };
     }
     fs::create_dir_all(home())?;
     if mode == "/updated" {
@@ -767,12 +929,45 @@ fn run() -> Result<()> {
     ui::run(mode)
 }
 
+fn run_fixed(arg: &str, args: &[String]) -> Result<()> {
+    let mode = if arg == "scan" {
+        read(home().join("mode.txt"))
+    } else {
+        String::new()
+    };
+    let (mode, expected) = search::worker_mode(&mode)?;
+    if !matches!(mode, "watch" | "accept" | "current" | "clear_pool") {
+        let _ = fs::remove_file(search::pending());
+    }
+    if mode == "clear_pool" {
+        Pool::default().save()?;
+        report(100, "пул очищен", "");
+        return Ok(());
+    }
+    let mut p = Profile::load()?;
+    p.detect()?;
+    report(1, "Проверяю профиль…", "");
+    match arg {
+        "check" => p.login(),
+        "scan" => match mode {
+            "current" => p.current_only(),
+            "watch" | "accept" => p.transaction(|p| p.watch_request(expected)),
+            "pause" | "restart" | "resume" => p.transaction(|p| p.control(mode)),
+            _ => p.scan(mode),
+        },
+        "update" => update(&mut p, args.get(3).zip(args.get(4))),
+        "import" => import(&mut p, args.get(3).context("Укажите папку")?),
+        _ => bail!("Неизвестная задача"),
+    }
+}
+
 mod draw;
 #[link(name = "wininet")]
 extern "system" {
     fn InternetGetConnectedState(flags: *mut u32, reserved: u32) -> i32;
 }
 fn network_available() -> bool {
+    // SAFETY: the result flags point to a writable DWORD, reserved must be zero.
     unsafe { InternetGetConnectedState(&mut 0, 0) != 0 }
 }
 
@@ -781,15 +976,20 @@ fn shortlist(profiles: &[String], old: &str, table: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| {
             let s = parse(line);
-            let cost = score(&s);
+            let stats = ProfileStats::new(&s);
             let name = line.split('|').next()?;
             let p = profiles.iter().find(|a| short(a) == name)?;
-            (cost >= 0).then_some((s[0].len() < 10, cost, p))
+            stats.qualified(s[0].len()).then_some((
+                stats.unhealthy(),
+                s[0].len() < 10,
+                stats.score,
+                p,
+            ))
         })
         .collect::<Vec<_>>();
     ranked.sort();
     let mut out = vec![old.to_owned()];
-    for p in ranked.iter().map(|t| t.2).chain(profiles.iter()) {
+    for p in ranked.iter().map(|t| t.3).chain(profiles.iter()) {
         if !out.contains(p) {
             out.push(p.clone())
         }
@@ -805,7 +1005,7 @@ fn quick_candidates() {
     let q = shortlist(
         &list,
         &list[1],
-        "ALT4|1|10|20|30\nALT|1|-1|20|20\nALT3|1|80|80|80",
+        "ALT4|1|10|20|30|80|80|80\nALT|1|-1|20|20\nALT3|1|80|80|80|80|80|80",
     );
     assert_eq!(q, [list[1].clone(), list[3].clone(), list[2].clone()]);
 }

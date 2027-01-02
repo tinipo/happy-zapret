@@ -1,6 +1,7 @@
 //! Optional local support report. This never reads watch.log or service.log:
 //! they may contain arbitrary text from subprocesses and file paths.
 use super::*;
+pub mod game;
 use std::sync::atomic::{AtomicBool, Ordering};
 const LIMIT: u64 = 512 * 1024;
 const FLAG: &str = "support.enabled";
@@ -8,6 +9,13 @@ const FILE: &str = "happy-zapret-report.txt";
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static LOCK: Mutex<()> = Mutex::new(());
+
+// These locks serialize file access only. If a reader panicked, we still
+// need to honour requests to disable logging and delete the report.
+fn file_guard(lock: &'static Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 // Keep tests independent of the installed application's consent and reports.
 #[cfg(test)]
@@ -20,9 +28,11 @@ pub(super) fn home() -> P {
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
+#[cfg(feature = "terminal")]
 pub fn failed() -> bool {
     FAILED.load(Ordering::Relaxed)
 }
+#[cfg(any(feature = "terminal", test))]
 pub fn path() -> P {
     home().join(FILE)
 }
@@ -53,17 +63,17 @@ fn append(dir: &Path, line: &str) -> Result<()> {
         entry.len() as u64 <= LIMIT / 2,
         "запись отчёта слишком длинная"
     );
-    if len + entry.len() as u64 > LIMIT {
+    if len.saturating_add(entry.len() as u64) > LIMIT {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = fs::File::open(&file)?;
-        f.seek(SeekFrom::End(-(LIMIT as i64 / 2)))?;
+        f.seek(SeekFrom::Start(len.saturating_sub(LIMIT / 2)))?;
         let mut tail = Vec::new();
         f.take(LIMIT / 2).read_to_end(&mut tail)?;
-        let first = tail
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
-        let mut bytes = tail[first..].to_vec();
+        let mut bytes = tail
+            .splitn(2, |&b| b == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+            .to_vec();
         bytes.extend(entry.as_bytes());
         atomic(file, bytes)?;
     } else {
@@ -75,34 +85,58 @@ fn append(dir: &Path, line: &str) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(any(feature = "terminal", test))]
 fn consent(dir: &Path, on: bool) -> Result<()> {
     if on {
         append(dir, "начало записи · время местное, задержки в мс")?;
     }
     atomic(dir.join(FLAG), if on { "1" } else { "0" })
 }
+#[cfg(any(feature = "terminal", test))]
 pub fn set(on: bool) -> Result<()> {
-    let _lock = LOCK.lock().unwrap();
-    consent(&home(), on)?;
-    ENABLED.store(on, Ordering::Release);
+    if on {
+        let _lock = file_guard(&LOCK);
+        consent(&home(), true)?;
+        ENABLED.store(true, Ordering::Release);
+        FAILED.store(false, Ordering::Relaxed);
+        Ok(())
+    } else {
+        disable(false)
+    }
+}
+#[cfg(any(feature = "terminal", test))]
+fn disable(clear_file: bool) -> Result<()> {
+    // Same order as poll(): the console lock always precedes the report lock.
+    let _reader = game::reader_guard();
+    let _lock = file_guard(&LOCK);
+    ENABLED.store(false, Ordering::Release);
+    let flag = consent(&home(), false);
+    let stop = game::remove_cursor();
+    let clear = if clear_file { remove_report() } else { Ok(()) };
+    flag?;
+    stop?;
+    clear?;
     FAILED.store(false, Ordering::Relaxed);
     Ok(())
 }
+#[cfg(feature = "terminal")]
 pub fn clear() -> Result<()> {
-    set(false)?;
-    let _lock = LOCK.lock().unwrap();
+    disable(true)
+}
+#[cfg(any(feature = "terminal", test))]
+fn remove_report() -> Result<()> {
     regular(&path())?;
     match fs::remove_file(path()) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
 }
+#[cfg(any(feature = "terminal", test))]
 fn export(src: &Path, dest: &Path) -> Result<()> {
-    ensure!(
-        (1..=LIMIT).contains(&regular(src)?),
-        "нет сохранённых событий"
-    );
-    let bytes = fs::read(src)?;
+    let size = regular(src)?;
+    ensure!((1..=LIMIT).contains(&size), "нет сохранённых событий");
+    let bytes = net::read_asset(fs::File::open(src)?, Some(size), LIMIT)
+        .context("Отчёт изменился во время копирования")?;
     let mut out = fs::File::create_new(dest)?;
     if let Err(e) = out.write_all(&bytes) {
         drop(out);
@@ -111,13 +145,14 @@ fn export(src: &Path, dest: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "terminal")]
 pub fn save_copy() -> Result<String> {
-    let _lock = LOCK.lock().unwrap();
+    let _lock = file_guard(&LOCK);
     let name = format!("happy-zapret-report-{}.txt", stamp() / 1_000_000);
     #[cfg(test)]
     let dest = home();
     #[cfg(not(test))]
-    let dest = known(&FOLDERID_Downloads);
+    let dest = known(&FOLDERID_Downloads).context("Недоступна папка загрузок")?;
     export(&path(), &dest.join(&name))?;
     Ok(name)
 }
@@ -125,7 +160,7 @@ fn write(line: &str) {
     if !enabled() {
         return;
     }
-    let _lock = LOCK.lock().unwrap();
+    let _lock = file_guard(&LOCK);
     if enabled() && append(&home(), line).is_err() {
         FAILED.store(true, Ordering::Relaxed);
     }
@@ -239,6 +274,15 @@ pub fn samples(label: &'static str, name: &str, s: &Series) {
         };
         text.push_str(&format!(" {key}={delay}({ok}/{})", values.len()));
     }
+    if s[0].len() > 1 {
+        let stats = ProfileStats::new(s);
+        for (key, lane) in ["yt", "dc", "cf"].iter().zip(&stats.lanes) {
+            text.push_str(&format!(
+                " {key}_p95={} {key}_jitter={}",
+                lane.p95, lane.jitter
+            ));
+        }
+    }
     write(&text)
 }
 pub fn toast(shown: bool, our_focus: bool, changed: bool) {
@@ -268,10 +312,19 @@ fn reason(text: &str) -> &'static str {
     let text = text.to_lowercase();
     for (part, kind) in [
         ("ошибка восстановления", "не удалось вернуть профиль"),
-        ("требует исправной установки", "установка повреждена или не завершена"),
+        (
+            "требует исправной установки",
+            "установка повреждена или не завершена",
+        ),
         ("проверьте папку zapret", "нет профиля или папки zapret"),
-        ("без результата", "задача Windows завершилась без результата"),
-        ("не поддерживает фоновую", "профиль не поддерживает фоновую замену"),
+        (
+            "без результата",
+            "задача Windows завершилась без результата",
+        ),
+        (
+            "не поддерживает фоновую",
+            "профиль не поддерживает фоновую замену",
+        ),
         ("требует ручного запуска", "профиль требует ручного запуска"),
         ("сеть недоступна", "сеть недоступна"),
         ("отменён", "отмена"),

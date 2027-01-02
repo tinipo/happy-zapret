@@ -1,6 +1,8 @@
 use super::*;
 use isolate::Options;
 #[cfg(test)]
+mod finals_lab;
+#[cfg(test)]
 mod offline;
 mod queue;
 #[cfg(test)]
@@ -25,14 +27,26 @@ impl Settings {
     }
     fn parse(s: &str) -> Self {
         let mut v = s.split_whitespace();
+        let fields = (v.next(), v.next(), v.next(), v.next());
+        // Retain two-field manual preferences. Never infer consent for an
+        // automatic change from malformed input.
+        let valid = matches!(
+            fields,
+            (
+                Some("1" | "2" | "4" | "8"),
+                Some("0" | "1"),
+                None | Some("0" | "1"),
+                None
+            )
+        );
         Self {
-            width: match v.next() {
+            width: match fields.0 {
                 Some("1") => 1,
                 Some("4" | "8") => 4,
                 _ => 2,
             },
-            enabled: v.next() == Some("1"),
-            auto: v.next() == Some("1"),
+            enabled: valid && fields.1 == Some("1"),
+            auto: valid && fields.2 == Some("1"),
         }
     }
     pub fn save(self) -> Result<()> {
@@ -42,60 +56,225 @@ impl Settings {
         )
     }
 }
-fn unhealthy(s: &Series) -> bool {
-    score(s) < 0 || s[2].contains(&-1) || med(&s[2]) > 200 || med(&s[0]).max(med(&s[1])) >= 600
+impl ProfileStats<'_> {
+    pub(super) fn unhealthy(&self) -> bool {
+        !self.critical_ok() || self.lanes[2].median > 200 || self.https_latency() >= 600
+    }
 }
-// A failed request makes score(old) unavailable, not its successful medians.
-// Keep the safety floor for both automatic and confirmed manual replacements.
-fn safe_candidate(old: &Series, new: &Series) -> bool {
-    if !unhealthy(old)
-        || score(new) < 0
-        || new[2..5].iter().any(|v| v.contains(&-1))
-        || old[..3].iter().any(|v| v.len() != new[0].len())
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replacement {
+    Rejected,
+    Compromise,
+    Better,
+}
+
+// Even if an error invalidates the score, keep the old successful medians
+// as the safety floor for both manual and automatic replacements.
+fn replacement(old: &ProfileStats<'_>, new: &ProfileStats<'_>) -> Replacement {
+    if !old.unhealthy()
+        || !new.critical_ok()
+        || old.samples[3..6]
+            .iter()
+            .zip(&new.samples[3..6])
+            .any(|(a, b)| !a.is_empty() && b.is_empty())
+        || old.samples[..3]
+            .iter()
+            .any(|v| v.len() != new.samples[0].len())
     {
-        return false;
+        return Replacement::Rejected;
     }
-    for (i, limit) in [600, 600, 201].into_iter().enumerate() {
-        let a = med(&old[i]);
-        let b = med(&new[i]);
-        if b < 0 || (a < limit && b >= limit) || (a >= limit && b > a) {
-            return false;
+    let mut improves_all = true;
+    for ((original, candidate), limit) in old.lanes.iter().zip(new.lanes).zip([600, 600, 201]) {
+        let a = original.median;
+        let b = candidate.median;
+        if b < 0
+            || (a < limit && b >= limit)
+            || (a >= limit && b > a)
+            || (a >= 0 && b > a.saturating_add(a.max(100) / 2))
+            || candidate.p95 > limit.max(original.p95.saturating_mul(2))
+        {
+            return Replacement::Rejected;
         }
-        // Ignore small fluctuations, never trade a major slowdown for another service.
-        if a >= 0 && b > a + a.max(100) / 2 {
-            return false;
-        }
-        if p95(&new[i]) > limit.max(p95(&old[i]).saturating_mul(2)) {
-            return false;
+        if a >= limit && i64::from(b) * 5 > i64::from(a) * 4 {
+            improves_all = false;
         }
     }
-    true
+    let broken = !old.critical_ok();
+    if !new.unhealthy()
+        && improves_all
+        && (broken || i64::from(new.score) * 10 <= i64::from(old.score) * 9)
+    {
+        Replacement::Better
+    } else if broken || new.score < old.score {
+        Replacement::Compromise
+    } else {
+        Replacement::Rejected
+    }
 }
+
 fn better(old: &Series, new: &Series) -> bool {
-    if !safe_candidate(old, new) || unhealthy(new) {
-        return false;
+    replacement(&ProfileStats::new(old), &ProfileStats::new(new)) == Replacement::Better
+}
+
+#[cfg(test)]
+fn unhealthy(s: &Series) -> bool {
+    ProfileStats::new(s).unhealthy()
+}
+
+#[cfg(test)]
+fn compromise(old: &Series, new: &Series) -> bool {
+    replacement(&ProfileStats::new(old), &ProfileStats::new(new)) == Replacement::Compromise
+}
+
+// Compute a key once per candidate in this round. Keep input order for ties.
+fn rank_candidates(
+    samples: &[Series],
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, i32)> {
+    let mut ranked: Vec<_> = indices
+        .into_iter()
+        .filter_map(|i| {
+            let s = samples.get(i)?;
+            let stats = ProfileStats::new(s);
+            (stats.qualified(s[0].len()) && matches!(s[0].len(), 3 | 10 | 13 | 20)).then_some((
+                i,
+                stats.score,
+                stats.unhealthy(),
+            ))
+        })
+        .collect();
+    ranked.sort_by_key(|&(_, cost, slow)| (slow, cost));
+    ranked.into_iter().map(|(i, s, _)| (i, s)).collect()
+}
+
+fn preliminary_order(samples: &[Series]) -> Vec<usize> {
+    let eligible = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (s[0].len() == 3).then_some(i));
+    rank_candidates(samples, eligible)
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn scan_progress(done: usize, total: usize) -> i32 {
+    4 + i32::try_from(
+        done.saturating_mul(57)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(57),
+    )
+    .unwrap_or_default()
+}
+
+// Stage the whole batch before replacing any preliminary data. A failed
+// queue must not leak a partial ranking. Preserve preliminary order on ties.
+fn parallel_final(
+    names: &[String],
+    samples: &mut [Series],
+    width: usize,
+    probe: impl Fn(&str, route::Lane, &cancel::Token) -> Result<Series> + Sync,
+    progress: impl Fn(usize, usize),
+) -> Result<Vec<usize>> {
+    ensure!(
+        names.len() == samples.len() && matches!(width, 2 | 4),
+        "неверный список финалистов"
+    );
+    let mut top = preliminary_order(samples);
+    top.truncate(3);
+    if top.is_empty() {
+        return Ok(top);
     }
-    for (i, limit) in [600, 600, 201].into_iter().enumerate() {
-        let a = med(&old[i]);
-        if a >= limit && med(&new[i]) * 5 > a * 4 {
-            return false;
+    let finalists = top
+        .iter()
+        .map(|&i| names.get(i).cloned().context("неизвестный финалист"))
+        .collect::<Result<Vec<_>>>()?;
+    let order: Vec<_> = (0..top.len()).collect();
+    let batch = queue::run(
+        &finalists,
+        width,
+        &order,
+        |i, lane, token| {
+            probe(
+                finalists.get(i).context("финалист недоступен")?,
+                lane,
+                token,
+            )
+        },
+        |_, _, _, _| Ok(None),
+        |done, _| progress(done, top.len()),
+    )?;
+    for s in &batch.samples {
+        check_attempt(s, 10)?;
+    }
+    for (i, s) in top.iter().copied().zip(batch.samples) {
+        *samples.get_mut(i).context("нет строки финалиста")? = s;
+    }
+    top.retain(|&i| {
+        samples
+            .get(i)
+            .is_some_and(|s| ProfileStats::new(s).qualified(10))
+    });
+    Ok(top)
+}
+
+// An early exit is valid only when a mandatory check actually failed.
+// A truncated but otherwise clean result is an infrastructure error.
+fn check_attempt(s: &Series, expected: usize) -> Result<()> {
+    let n = s[0].len();
+    ensure!(
+        (2..=expected).contains(&n)
+            && s[1].len() == n
+            && s[2].len() == n
+            && s[3..6].iter().all(|v| v.len() == 1)
+            && s.iter().flatten().all(|v| (-1..=PROBE_LIMIT).contains(v))
+            && (n == expected || !ProfileStats::new(s).critical_ok()),
+        "неполный замер финалиста"
+    );
+    Ok(())
+}
+
+fn select_finalists(
+    samples: &mut [Series],
+    quick: bool,
+    mut test: impl FnMut(usize, i32) -> Result<Series>,
+) -> Result<Vec<usize>> {
+    let mut finals = vec![];
+    for (attempt, i) in preliminary_order(samples).into_iter().enumerate() {
+        if attempt >= 3 && !finals.is_empty() {
+            break;
+        }
+        let row = samples.get_mut(i).context("финалист недоступен")?;
+        if !quick {
+            let next = test(
+                i,
+                match attempt {
+                    0 => 62,
+                    1 => 69,
+                    _ => 76,
+                },
+            )?;
+            check_attempt(&next, 10)?;
+            *row = next;
+        }
+        if quick || ProfileStats::new(row).qualified(10) {
+            finals.push(i);
         }
     }
-    score(old) < 0 || old[2].contains(&-1) || score(new) * 10 <= score(old) * 9
+    Ok(finals)
 }
-fn compromise(old: &Series, new: &Series) -> bool {
-    safe_candidate(old, new)
-        && !better(old, new)
-        && (score(old) < 0 || old[2].contains(&-1) || score(new) < score(old))
-}
+
 fn close_pair(finals: &[usize], samples: &[Series]) -> Option<[usize; 2]> {
-    let mut ranked = finals.to_vec();
-    ranked.retain(|&i| score(&samples[i]) >= 0);
-    ranked.sort_by_key(|&i| score(&samples[i]));
-    let &[a, b, ..] = ranked.as_slice() else {
+    let ranked = rank_candidates(samples, finals.iter().copied());
+    let &[(a, first), (b, second), ..] = ranked.as_slice() else {
         return None;
     };
-    (i64::from(score(&samples[b])) * 100 <= i64::from(score(&samples[a])) * 105).then_some([a, b])
+    (ProfileStats::new(samples.get(a)?).unhealthy()
+        == ProfileStats::new(samples.get(b)?).unhealthy()
+        && i64::from(second) * 100 <= i64::from(first) * 105)
+        .then_some([a, b])
 }
 
 fn repeat_close(
@@ -106,103 +285,97 @@ fn repeat_close(
     let Some(pair) = close_pair(finals, samples) else {
         return Ok(());
     };
-    // Only the two leaders get a second pass. Reverse order to reduce time bias.
-    for (j, i) in pair.into_iter().rev().enumerate() {
-        let again = probe(i, 83 + 6 * j as i32)?;
+    for (i, p) in pair.into_iter().rev().zip([83, 89]) {
+        let again = probe(i, p)?;
+        check_attempt(&again, 3)?;
+        let row = samples.get_mut(i).context("финалист недоступен")?;
         ensure!(
-            samples[i][..3]
-                .iter()
-                .chain(&again[..3])
-                .all(|v| v.len() == 10),
+            ProfileStats::new(row).qualified(10),
             "неполный повтор финала"
         );
-        for (dst, src) in samples[i].iter_mut().zip(again) {
+        for (dst, src) in row.iter_mut().zip(again) {
             dst.extend(src)
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
+fn choose_winner(
+    samples: &mut [Series],
+    quick: bool,
+    probe: impl FnMut(usize, usize, i32) -> Result<Series>,
+) -> Result<usize> {
+    finish_contest(samples, quick, None, probe)
+}
+
+fn finish_contest(
+    samples: &mut [Series],
+    quick: bool,
+    parallel: Option<Vec<usize>>,
+    mut probe: impl FnMut(usize, usize, i32) -> Result<Series>,
+) -> Result<usize> {
+    let finals = match parallel {
+        Some(ready) => ready,
+        None => select_finalists(samples, quick, |i, p| probe(i, 10, p))?,
+    };
+    if quick {
+        return finals.first().copied().context("нет подходящего профиля");
+    }
+    repeat_close(&finals, samples, |i, p| probe(i, 3, p))?;
+    if let Some(&(i, _)) = rank_candidates(samples, finals).first() {
+        return Ok(i);
+    }
+    // No viable finalist, including two leaders lost during the repeat.
+    // Failed full attempts can never re-enter as three-round reserves.
+    for i in preliminary_order(samples) {
+        let next = probe(i, 10, 89)?;
+        check_attempt(&next, 10)?;
+        let row = samples.get_mut(i).context("резерв недоступен")?;
+        *row = next;
+        if ProfileStats::new(row).qualified(10) {
+            return Ok(i);
+        }
+    }
+    bail!("нет подходящего профиля")
+}
+
 pub fn pending() -> P {
     vault().join("replacement.txt")
 }
-fn fresh() -> bool {
-    fs::metadata(pending())
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < ms(900000))
-}
+#[cfg(test)]
 pub fn snapshot(name: &str, s: &Series) -> String {
+    snapshot_from_stats(name, &ProfileStats::new(s))
+}
+fn snapshot_from_stats(name: &str, stats: &ProfileStats<'_>) -> String {
     format!(
         "100\n{} · мониторинг · {}\n{}\n{}",
         short(name),
-        grade(s),
-        row(name, s),
+        stats.grade(),
+        row(name, stats.samples),
         clock()
     )
 }
-pub fn tick(publish: impl FnOnce(String)) -> Result<()> {
-    if !Settings::load().enabled {
-        support::event("пропуск · выключено в настройках");
-        return Ok(());
-    }
-    cancelled()?;
-    let mut p = Profile::load()?;
-    let Some(pid) = active(&p.root)? else {
-        support::event("пропуск · профиль остановлен");
-        return Ok(());
-    };
-    let id = isolate::identity(pid)?;
-    p.detect()?;
-    for attempt in 0..2 {
-        let s = routed(&p.alt, 1, -1, 0, 5500, None)?;
-        support::samples(if attempt == 0 { "мониторинг" } else { "повтор" }, &p.alt, &s);
-        cancelled()?;
-        if active(&p.root)? != Some(pid)
-            || isolate::identity(pid)? != id
-            || !Settings::load().enabled
-        {
-            support::event("пропуск · изменились настройки или процесс");
-            return Ok(());
-        }
-        let bad = unhealthy(&s);
-        if bad && attempt == 0 {
-            cancel::USER.wait(ms(1500))?;
-            continue;
-        }
-        let result = snapshot(&p.alt, &s);
-        if let Err(e) = atomic(home().join("monitor-result.txt"), &result) {
-            log(home().join("watch.log"), &e.to_string());
-        }
-        publish(result);
-        if !bad {
-            return Ok(());
-        }
-        break;
-    }
-    if Settings::load().enabled && online() {
-        cancelled()?;
-        support::event("проблема подтверждена · поиск альтернатив");
-        dispatch("watch")?
-    } else {
-        support::event("поиск пропущен · нет сети или мониторинг отключён");
-    }
-    cancelled()
-}
+mod monitor;
+#[cfg(feature = "terminal")]
+pub(crate) use monitor::decline_offer;
+pub use monitor::tick;
+pub(crate) use monitor::{
+    expire_offer, offer_for_ui, pending_ticket, review_offer, worker_mode, OfferTicket,
+};
 
 #[cfg(test)]
 fn schedule(
     names: &[String],
     width: usize,
-    probe: impl Fn(usize, route::Lane, u64) -> Result<Series> + Sync,
+    probe: impl Fn(usize, route::Lane) -> Result<Series> + Sync,
     progress: impl Fn(usize, usize),
 ) -> Result<Vec<Series>> {
     Ok(queue::run(
         names,
         width,
         &(0..names.len()).collect::<Vec<_>>(),
-        |i, lane, budget, _| probe(i, lane, budget),
+        |i, lane, _| probe(i, lane),
         |_, _, _, _| Ok(None),
         progress,
     )?
@@ -217,7 +390,15 @@ fn comparison(names: &[String], samples: &[Series]) -> Result<String> {
     for (name, s) in names.iter().zip(samples) {
         let n = s[0].len();
         ensure!(
-            matches!(n, 2 | 3 | 10 | 20) && s[1].len() == n && s[2].len() == n,
+            s[3..6].iter().all(|v| !v.is_empty()),
+            "{} · отсутствуют обязательные проверки",
+            short(name)
+        );
+        ensure!(
+            (matches!(n, 3 | 10 | 13 | 20)
+                || (matches!(n, 2 | 4..=9 | 12) && !ProfileStats::new(s).critical_ok()))
+                && s[1].len() == n
+                && s[2].len() == n,
             "{} · неполный замер, предыдущая история сохранена",
             short(name)
         );
@@ -240,28 +421,115 @@ fn save_comparison(
     // Infrastructure failures must never count as a failed network probe.
     let text = comparison(names, samples)?;
     cancelled()?;
+    let mut next = pool.clone();
     recovery::commit_history(dir, || {
-        pool.finish(
-            names
-                .iter()
-                .zip(samples.iter().map(|s| score(s) < 0))
-                .collect(),
-            true,
-        );
+        // Admission stays conservative. A queued profile, however, has to
+        // pass all mandatory checks before it rejoins the active list.
+        let outcomes = names
+            .iter()
+            .zip(samples)
+            .map(|(name, s)| {
+                let stats = ProfileStats::new(s);
+                let failed =
+                    stats.score < 0 || (next.contains(short(name)) && !stats.qualified(s[0].len()));
+                (name, failed)
+            })
+            .collect();
+        next.finish(outcomes, true);
         atomic(dir.join("comparison.txt"), text)?;
-        pool.save_in(dir)?;
+        next.save_in(dir)?;
         finish()
-    })
+    })?;
+    *pool = next;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Verification<'a> {
+    Search(&'a Series),
+    Watch(&'a Series),
+    Manual,
+}
+impl Verification<'_> {
+    fn rounds(self) -> usize {
+        match self {
+            Self::Watch(_) | Self::Manual => 5,
+            Self::Search(_) => 3,
+        }
+    }
+    fn check(self, actual: &Series) -> Result<()> {
+        let stats = ProfileStats::new(actual);
+        for (i, (name, values)) in NAMES.iter().zip(&actual[..6]).enumerate() {
+            ensure!(
+                !values.is_empty()
+                    && values.len() == if i >= 3 { 1 } else { self.rounds() }
+                    && values.iter().all(|&v| (0..=PROBE_LIMIT).contains(&v)),
+                "{} · ошибка после переключения",
+                name
+            );
+        }
+        match self {
+            Self::Manual => {}
+            Self::Watch(old) => ensure!(better(old, actual), "замена не подтвердила улучшение"),
+            Self::Search(expected) => {
+                let reference = ProfileStats::new(expected);
+                ensure!(
+                    matches!(expected[0].len(), 3 | 10 | 13 | 20)
+                        && reference.qualified(expected[0].len()),
+                    "неполный исходный замер победителя"
+                );
+                for (((target, observed), limit), name) in reference
+                    .lanes
+                    .iter()
+                    .zip(stats.lanes)
+                    .zip([600, 600, 201])
+                    .zip(NAMES)
+                {
+                    let before = target.median;
+                    let now = observed.median;
+                    ensure!(
+                        before >= 0
+                            && !(now >= limit
+                                && (before < limit || now > before.saturating_add(before / 2))),
+                        "{} · вместо {} мс получено {} мс",
+                        name,
+                        before,
+                        now
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// A full process scan is valid only outside a batch. While it runs, other
+// lanes legitimately have extra winws2 processes. Check only the original
+// PID and its creation time here. The coordinator checks exclusivity again
+// after every worker has exited, before any decision or publication.
+fn verify_primary(pid: Option<u32>, expected: Option<&str>) -> Result<()> {
+    cancelled()?;
+    ensure!(
+        pid.map(isolate::identity).transpose()?.as_deref() == expected,
+        "основной профиль изменился"
+    );
+    Ok(())
+}
+
+#[test]
+fn primary_identity_is_independent_of_parallel_workers() -> Result<()> {
+    let pid = std::process::id();
+    let identity = isolate::identity(pid)?;
+    verify_primary(Some(pid), Some(&identity))?;
+    verify_primary(None, None)?;
+    assert!(verify_primary(Some(pid), Some("old creation time")).is_err());
+    assert!(verify_primary(None, Some(&identity)).is_err());
+    Ok(())
 }
 
 impl Profile {
     #[cfg(test)]
-    pub(super) fn batch(
-        &self,
-        options: &Options,
-        names: &[String],
-        retry: u64,
-    ) -> Result<Vec<Series>> {
+    pub(super) fn batch(&self, options: &Options, names: &[String]) -> Result<Vec<Series>> {
         ensure!((1..=route::MAX).contains(&names.len()));
         let pid = active(&self.root)?;
         ensure!(
@@ -274,13 +542,7 @@ impl Profile {
                 .enumerate()
                 .map(|(i, name)| {
                     scope.spawn(move || {
-                        options.test(
-                            &self.root,
-                            name,
-                            route::Lane::new(i, names.len())?,
-                            3,
-                            retry,
-                        )
+                        options.test(&self.root, name, route::Lane::new(i, names.len())?, 3)
                     })
                 })
                 .collect();
@@ -295,46 +557,47 @@ impl Profile {
         ensure!(active(&self.root)? == pid, "основной профиль изменился");
         Ok(samples)
     }
-    fn verify_winner(&self, a: &str, previous: Option<&Series>) -> Result<Series> {
+    fn verify_winner(&self, a: &str, verification: Verification<'_>) -> Result<Series> {
         cancelled()?;
         let pid = active(&self.root)?.context("профиль остановлен")?;
         let token = isolate::identity(pid)?;
-        let s = routed(a, if previous.is_some() { 5 } else { 3 }, -1, 0, 5500, None)?;
+        let (base, step) = if matches!(verification, Verification::Manual) {
+            (8, 80)
+        } else {
+            (-1, 0)
+        };
+        let s = measure(a, verification.rounds(), base, step)?;
         ensure!(
             active(&self.root)? == Some(pid) && isolate::identity(pid)? == token,
             "профиль изменился во время проверки победителя"
         );
-        ensure!(
-            score(&s) >= 0 && previous.is_none_or(|old| better(old, &s)),
-            "проверка после переключения не пройдена"
-        );
+        verification
+            .check(&s)
+            .with_context(|| format!("{} · проверка не пройдена", short(a)))?;
         Ok(s)
     }
-    fn switch_verified(&mut self, a: &str, previous: Option<&Series>) -> Result<Series> {
+    fn switch_verified(&mut self, a: &str, expected: &Series) -> Result<Series> {
         cancelled()?;
         if self.alt != a || active(&self.root)?.is_none() {
-            if previous.is_some() {
-                // Both monitoring modes require a quiet launcher. Prepare it
-                // before disconnecting. A failed trial must roll back rather
-                // than retry the candidate with the original windowed BAT.
-                let launch = isolate::watch_launcher(&self.root, a)?;
-                self.stop()?;
-                self.prepare_start(a)?;
-                self.spawn_profile(&launch)?;
-            } else {
-                self.stop()?;
-                self.start(a)?;
-            }
+            self.stop()?;
+            self.start(a)?;
         }
-        self.verify_winner(a, previous)
+        self.verify_winner(a, Verification::Search(expected))
     }
 
-    fn native_sample(&mut self, a: &str, n: usize, p: i32, budget: u64) -> Result<Series> {
+    fn native_sample(&mut self, a: &str, n: usize, p: i32) -> Result<Series> {
         cancelled()?;
         self.stop()?;
         // Use the original profile BAT. Sequential scans require no port exclusions.
         self.launch_profile(a, false)?;
-        let s = measure_with_retry(a, n, p, if n == 10 { 6 } else { 2 }, budget)?;
+        let s = routed_with(
+            a,
+            ProbePlan::Candidate(n),
+            p,
+            if n == 10 { 6 } else { 2 },
+            None,
+            &cancel::USER,
+        )?;
         ensure!(
             active(&self.root)? == Some(self.owned),
             "{} · процесс остановлен во время проверки",
@@ -343,26 +606,48 @@ impl Profile {
         Ok(s)
     }
     pub(super) fn run_search(&mut self, mode: &str, width: usize) -> Result<()> {
-        let mut list = profiles(&self.root);
+        self.search_profiles(mode, width, profiles(&self.root), false)
+    }
+
+    pub(super) fn recover_startup(&mut self, width: usize) -> Result<()> {
+        let list = login::alternatives(profiles(&self.root), &self.alt)?;
+        self.search_profiles("scan", width, list, true)
+    }
+
+    fn search_profiles(
+        &mut self,
+        mode: &str,
+        width: usize,
+        mut list: Vec<String>,
+        recovering: bool,
+    ) -> Result<()> {
         if !matches!(mode, "quick" | "scan" | "connected") {
             let a = list
                 .iter()
                 .find(|a| short(a) == mode)
                 .context("профиль недоступен")?;
-            self.stop()?;
-            self.start(a)?;
-            let s = measure(a, 5, 8, 80)?;
+            if self.alt != *a || active(&self.root)?.is_none() {
+                self.stop()?;
+                self.start(a)?;
+            }
+            report(8, "Проверяю выбранный профиль", "");
+            let s = self.verify_winner(a, Verification::Manual)?;
             return self.complete(&s, "Выбран вручную");
         }
         let quick = mode == "quick";
         let keep = mode == "connected";
-        let mut pool = Pool::load(&list);
+        let mut pool = if quick || recovering {
+            Pool::load(&list)
+        } else {
+            Pool::for_scan(&list)?
+        };
         pool.select(&mut list, mode);
         if quick {
             list = shortlist(&list, &self.alt, &read(vault().join("comparison.txt")));
         }
         ensure!(!list.is_empty(), "нет доступных профилей");
         let primary = active(&self.root)?;
+        ensure!(!recovering || primary.is_none(), "профиль изменён извне");
         if keep {
             ensure!(
                 primary
@@ -388,7 +673,11 @@ impl Profile {
         } else {
             None
         };
-        let original = active(&self.root)?.map(isolate::identity).transpose()?;
+        let owner = active(&self.root)?;
+        let original = owner.map(isolate::identity).transpose()?;
+        if let Some(guard) = &self.guard {
+            guard.check(original.as_deref())?;
+        }
         let verify = |profile: &Profile| -> Result<()> {
             cancelled()?;
             if opt.is_some() {
@@ -411,20 +700,30 @@ impl Profile {
                 &list,
                 width,
                 &order,
-                |i, lane, budget, token| {
-                    opt.test_with(&self.root, &list[i], lane, 3, budget, token)
+                |i, lane, token| {
+                    verify_primary(owner, original.as_deref())?;
+                    opt.test_with(
+                        &self.root,
+                        list.get(i).context("профиль недоступен")?,
+                        lane,
+                        3,
+                        token,
+                    )
                 },
                 |_, _, _, _| Ok(None),
                 |done, i| {
                     report(
-                        4 + (57 * done / total) as i32,
-                        &format!("подбор ×{width} · {done} из {total} · {}", short(&list[i])),
+                        scan_progress(done, total),
+                        &format!(
+                            "подбор ×{width} · {done} из {total} · {}",
+                            list.get(i).map_or("—", |s| short(s))
+                        ),
                         "",
                     )
                 },
             )?;
             verify(self)?;
-            if let Err(e) = timings.save(&self.root, &list, &batch.elapsed) {
+            if let Err(e) = timings.save(&list, &batch.elapsed) {
                 log(
                     vault().join("service.log"),
                     &format!("История времени: {e}"),
@@ -433,80 +732,80 @@ impl Profile {
             batch.samples
         } else {
             let mut out = Vec::with_capacity(total);
-            let mut history = vec![];
             for (i, a) in list.iter().enumerate() {
-                let p = 4 + (57 * i / total) as i32;
+                let p = scan_progress(i, total);
                 report(
                     p,
-                    &format!("Подбор {} из {total} · {}", i + 1, short(a)),
+                    &format!("Подбор {} из {total} · {}", i.saturating_add(1), short(a)),
                     "",
                 );
-                let s = self.native_sample(a, 3, p, retry_budget(&history))?;
-                if score(&s) >= 0 {
-                    history.push(med(&s[0]).max(med(&s[1])));
-                }
+                let s = self.native_sample(a, 3, p)?;
                 out.push(s);
             }
             out
         };
         verify(self)?;
-        let mut order: Vec<_> = (0..samples.len())
-            .filter(|&i| score(&samples[i]) >= 0)
-            .collect();
-        order.sort_by_key(|&i| score(&samples[i]));
-        let mut finals = vec![];
-        for i in order {
+        let parallel = if let Some(options) = opt.as_ref().filter(|_| width > 1 && !quick) {
+            report(62, "Проверяю финалистов", "");
+            let top = parallel_final(
+                &list,
+                &mut samples,
+                width,
+                |name, lane, token| {
+                    verify_primary(owner, original.as_deref())?;
+                    options.test_with(&self.root, name, lane, 10, token)
+                },
+                |done, count| {
+                    report(
+                        match done {
+                            1 => 69,
+                            2 => 76,
+                            _ => 82,
+                        },
+                        &format!("финал · {done} из {count}"),
+                        "",
+                    )
+                },
+            )?;
             verify(self)?;
-            if !quick {
-                let p = 62 + 7 * finals.len() as i32;
-                report(p, &format!("финал · {}", short(&list[i])), "");
-                samples[i] = if let Some(opt) = &opt {
-                    opt.test(&self.root, &list[i], route::Lane::new(0, 1)?, 10, 5500)?
-                } else {
-                    self.native_sample(&list[i], 10, p, 5500)?
-                };
+            Some(top)
+        } else {
+            None
+        };
+        let i = finish_contest(&mut samples, quick, parallel, |i, n, p| {
+            verify(self)?;
+            let stage = if n == 3 {
+                "повтор финала"
+            } else {
+                "финал"
+            };
+            let name = list.get(i).context("финалист недоступен")?;
+            report(p, &format!("{stage} · {}", short(name)), "");
+            if let Some(opt) = &opt {
+                opt.test(&self.root, name, route::Lane::new(0, 1)?, n)
+            } else {
+                self.native_sample(name, n, p)
             }
-            if score(&samples[i]) >= 0 {
-                finals.push(i);
-            }
-            if finals.len() == 3 {
-                break;
-            }
-        }
+        })?;
         verify(self)?;
-        if !quick {
-            repeat_close(&finals, &mut samples, |i, base| {
-                verify(self)?;
-                report(base, &format!("повтор финала · {}", short(&list[i])), "");
-                if let Some(opt) = &opt {
-                    opt.test(&self.root, &list[i], route::Lane::new(0, 1)?, 10, 5500)
-                } else {
-                    self.native_sample(&list[i], 10, base, 5500)
-                }
-            })?;
-            verify(self)?;
-        }
-        let i = finals
-            .into_iter()
-            .filter(|&i| score(&samples[i]) >= 0)
-            .min_by_key(|&i| score(&samples[i]))
-            .context("нет подходящего профиля")?;
-        report(
-            96,
-            &format!("проверяю победителя · {}", short(&list[i])),
-            "",
-        );
+        let winner = list.get(i).context("профиль победителя недоступен")?;
+        let expected = samples.get(i).context("нет замера победителя")?;
+        report(96, &format!("проверяю победителя · {}", short(winner)), "");
         verify(self)?;
         let verified = if opt.is_none() {
-            if self.alt != list[i] || !active(&self.root)?.is_some_and(isolate::managed) {
+            if self.alt != *winner || !active(&self.root)?.is_some_and(isolate::managed) {
                 self.stop()?;
-                self.start(&list[i])?;
+                self.start(winner)?;
             }
-            self.verify_winner(&list[i], None)?
+            self.verify_winner(winner, Verification::Search(expected))?
         } else {
-            self.switch_verified(&list[i], None)?
+            self.switch_verified(winner, expected)?
         };
-        if quick {
+        if recovering {
+            // A partial recovery must not replace the last full comparison
+            // or count the failed startup against the user's pool.
+            self.complete(&verified, "Подключение восстановлено")
+        } else if quick {
             self.complete(&verified, "Быстрый подбор завершён")
         } else {
             let dir = vault();
@@ -514,152 +813,6 @@ impl Profile {
                 self.complete(&verified, "Подбор завершён")
             })
         }
-    }
-
-    pub fn watch(&mut self, manual: bool) -> Result<()> {
-        let cfg = Settings::load();
-        ensure!(
-            cfg.enabled && !(manual && cfg.auto),
-            "режим мониторинга изменён"
-        );
-        let pid = active(&self.root)?.context("профиль остановлен")?;
-        ensure!(
-            isolate::managed(pid),
-            "перезапустите zapret через трей для изоляции"
-        );
-        let id = isolate::identity(pid)?;
-        let saved = read(pending());
-        let candidate = saved
-            .split_once('\n')
-            .filter(|(token, _)| *token == id && fresh())
-            .map(|(_, a)| a.to_string());
-        if !manual && !cfg.auto && candidate.is_some() {
-            report(100, "ожидание замены", "");
-            return Ok(());
-        }
-        let opt = Options::load(&self.root)?;
-        let mut list = profiles(&self.root);
-        let pool = Pool::load(&list);
-        list.retain(|a| a != &self.alt && isolate::watchable(&self.root, a));
-        let preferred = if manual {
-            let a = candidate.context("нет актуальной замены")?;
-            ensure!(list.contains(&a), "профиль недоступен");
-            list = vec![a];
-            Vec::new()
-        } else {
-            pool.select(&mut list, "watch");
-            let table = read(vault().join("comparison.txt"));
-            let ranked: Vec<_> = list
-                .iter()
-                .filter(|a| {
-                    table.lines().any(|line| {
-                        line.split('|').next() == Some(short(a)) && score(&parse(line)) >= 0
-                    })
-                })
-                .cloned()
-                .collect();
-            shortlist(&ranked, &self.alt, &table)
-        };
-        let unchanged = || -> Result<()> {
-            cancelled()?;
-            ensure!(
-                Settings::load() == cfg && isolate::identity(pid)? == id,
-                "профиль или настройки изменились"
-            );
-            Ok(())
-        };
-        unchanged()?;
-        let old = routed(&self.alt, 3, -1, 0, 5500, None)?;
-        unchanged()?;
-        if !unhealthy(&old) {
-            let _ = fs::remove_file(pending());
-            report(100, "соединение восстановилось", "");
-            return Ok(());
-        }
-        let mut fallback = None;
-        if !list.is_empty() {
-            let mut timings = queue::Timings::load(&self.root);
-            let order = timings.order(&list, &preferred);
-            let confirming = Mutex::new(());
-            let batch = queue::run(
-                &list,
-                cfg.width,
-                &order,
-                |i, lane, _, token| {
-                    unchanged()?;
-                    opt.test_with(&self.root, &list[i], lane, 3, 5500, token)
-                },
-                |i, lane, s, token| {
-                    if !better(&old, s) {
-                        return Ok(None);
-                    }
-                    // An idle lane can confirm its own result immediately.
-                    // Never sample the current connection twice concurrently.
-                    let _guard = confirming.lock().unwrap();
-                    token.check()?;
-                    unchanged()?;
-                    let check = opt.test_with(&self.root, &list[i], lane, 5, 5500, token)?;
-                    let current = routed_with(&self.alt, 5, -1, 0, 5500, None, token)?;
-                    unchanged()?;
-                    Ok(better(&current, &check).then_some(current))
-                },
-                |_, _| {},
-            )?;
-            unchanged()?;
-            ensure!(
-                active(&self.root)? == Some(pid),
-                "основной профиль изменился"
-            );
-            if let Err(e) = timings.save(&self.root, &list, &batch.elapsed) {
-                log(
-                    vault().join("service.log"),
-                    &format!("История времени: {e}"),
-                );
-            }
-            if let Some((i, current)) = batch.found {
-                let a = &list[i];
-                unchanged()?;
-                if !manual && !cfg.auto {
-                    atomic(pending(), format!("{id}\n{a}"))?;
-                    if let Err(e) = unchanged() {
-                        let _ = fs::remove_file(pending());
-                        return Err(e);
-                    }
-                    report(100, &format!("замена готова · {}", short(a)), "");
-                    return Ok(());
-                }
-                if !manual {
-                    report(90, &format!("найдена замена · {}", short(a)), "");
-                    cancel::USER.wait(ms(2400))?;
-                }
-                unchanged()?;
-                ensure!(active(&self.root)? == Some(pid), "профиль изменился");
-                let checked = self.switch_verified(a, Some(&current))?;
-                ensure!(Settings::load() == cfg, "настройки изменены");
-                self.complete(&checked, "замена выполнена")?;
-                let _ = fs::remove_file(pending());
-                return Ok(());
-            }
-            fallback = batch
-                .samples
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| compromise(&old, s))
-                .min_by_key(|(_, s)| score(s))
-                .map(|(i, _)| short(&list[i]));
-        }
-        unchanged()?;
-        let _ = fs::remove_file(pending());
-        if manual {
-            bail!("кандидат не прошёл перепроверку")
-        }
-        if let Some(name) = fallback {
-            report(100, &format!("только вручную · {name}"), "")
-        } else {
-            report(100, "лучшей замены нет", "")
-        }
-
-        Ok(())
     }
 }
 #[test]
@@ -704,6 +857,31 @@ fn replacement_thresholds() {
     assert!(!Settings::parse("").enabled);
 }
 #[test]
+fn legacy_monitoring_settings_preserve_manual_mode_and_disabled_state() {
+    for (saved, width) in [("1", 1), ("2", 2), ("4", 4), ("8", 4)] {
+        let manual = Settings::parse(&format!("{saved} 1 0\r\n"));
+        assert!(manual.enabled && !manual.auto);
+        assert_eq!(manual.width, width);
+        assert_eq!(Settings::parse(&format!("{saved} 1")), manual);
+        for preference in ["0", "1"] {
+            let disabled = Settings::parse(&format!("{saved} 0 {preference}"));
+            assert!(!disabled.enabled);
+            assert_eq!(disabled.auto, preference == "1");
+        }
+    }
+    for bad in [
+        "? 1 1",
+        "3 1 1",
+        "2 1 1 1",
+        "2 1 x",
+        "2 1 1\n2 0 0",
+        "4 ? 1",
+    ] {
+        let cfg = Settings::parse(bad);
+        assert!(!cfg.enabled && !cfg.auto, "{bad}");
+    }
+}
+#[test]
 #[ignore]
 fn isolated_pair() -> Result<()> {
     ensure!(unsafe { IsUserAnAdmin() } != 0);
@@ -715,7 +893,7 @@ fn isolated_pair() -> Result<()> {
         "general (FAKE TLS AUTO ALT)".to_owned(),
     ];
     let t = Instant::now();
-    let data = p.batch(&options, &names, 5500)?;
+    let data = p.batch(&options, &names)?;
     for (a, s) in names.iter().zip(&data) {
         println!("{}", row(a, s));
     }
@@ -729,7 +907,14 @@ fn isolated_pair() -> Result<()> {
 fn isolated_transport() -> Result<()> {
     ensure!(active(&Profile::load()?.root)?.is_none());
     let route = route::Route::new(route::Lane::new(0, 1)?)?;
-    let data = routed("probe", 3, -1, 0, 5500, Some(&route))?;
+    let data = routed_with(
+        "probe",
+        ProbePlan::Candidate(3),
+        -1,
+        0,
+        Some(&route),
+        &cancel::USER,
+    )?;
     println!("{}", row("probe", &data));
     ensure!(data[..3].iter().any(|s| med(s) >= 0));
     Ok(())
@@ -745,15 +930,14 @@ fn profile_matrix() -> Result<()> {
         let opt = Options::load(&p.root)?;
         let names = profiles(&p.root);
         let all = Instant::now();
-        let mut history = Vec::new();
-        let mut sample = |phase: &str, batch: &[String], retry: u64| -> Result<Vec<Series>> {
+        let mut sample = |phase: &str, batch: &[String]| -> Result<Vec<Series>> {
             ensure!(active(&p.root)?.is_none(), "profile changed");
             let t = Instant::now();
-            let tests = p.batch(&opt, batch, retry)?;
+            let tests = p.batch(&opt, batch)?;
             for (slot, (a, s)) in batch.iter().zip(&tests).enumerate() {
                 writeln!(
                     out,
-                    "{phase};{};{slot};{};{};{retry};{};{}",
+                    "{phase};{};{slot};{};{};{PROBE_MS};{};{}",
                     all.elapsed().as_millis(),
                     short(a),
                     t.elapsed().as_millis(),
@@ -764,32 +948,23 @@ fn profile_matrix() -> Result<()> {
             out.flush()?;
             Ok(tests)
         };
-        let mut baseline = vec![];
-        for a in &names {
-            let s = sample("single", std::slice::from_ref(a), retry_budget(&history))?.remove(0);
-            if score(&s) >= 0 {
-                history.push(med(&s[0]).max(med(&s[1])))
+        let mut good = vec![];
+        let mut bad = vec![];
+        for (i, a) in names.iter().enumerate() {
+            let s = sample("single", std::slice::from_ref(a))?.remove(0);
+            let stats = ProfileStats::new(&s);
+            if stats.score >= 0 {
+                good.push((i, stats.score));
+            } else {
+                bad.push(i);
             }
-            baseline.push(s);
         }
-        let mut good: Vec<_> = (0..names.len())
-            .filter(|&i| score(&baseline[i]) >= 0)
-            .collect();
-        good.sort_by_key(|&i| score(&baseline[i]));
-        let bad: Vec<_> = (0..names.len())
-            .filter(|&i| score(&baseline[i]) < 0)
-            .collect();
-        let budget = retry_budget(&history);
-        history.clear();
+        good.sort_by_key(|&(_, cost)| cost);
         for pair in names.chunks(2) {
-            for s in sample("dual", pair, retry_budget(&history))? {
-                if score(&s) >= 0 {
-                    history.push(med(&s[0]).max(med(&s[1])))
-                }
-            }
+            sample("dual", pair)?;
         }
-        if let (Some(&g), Some(&b)) = (good.first(), bad.first()) {
-            let h = *good.get(1).unwrap_or(&g);
+        if let (Some(&(g, _)), Some(&b)) = (good.first(), bad.first()) {
+            let h = good.get(1).map_or(g, |&(i, _)| i);
             let d = *bad.get(1).unwrap_or(&b);
             for (tag, i, j) in [
                 ("GB", g, b),
@@ -803,10 +978,10 @@ fn profile_matrix() -> Result<()> {
                 ("GB2", h, d),
                 ("BG2", d, h),
             ] {
-                sample(tag, &[names[i].clone(), names[j].clone()], budget)?;
+                sample(tag, &[names[i].clone(), names[j].clone()])?;
             }
             for i in [b, g, d, h] {
-                sample("repeat", &names[i..=i], budget)?;
+                sample("repeat", &names[i..=i])?;
             }
         }
         ensure!(active(&p.root)?.is_none());
@@ -860,10 +1035,10 @@ fn finalist_matrix() -> Result<()> {
                 let id = short(a);
                 ensure!(active(&p.root)?.is_none());
                 let t = Instant::now();
-                let s = opt.test(&p.root, a, route::Lane::new(0, 1)?, 10, 5500)?;
+                let s = opt.test(&p.root, a, route::Lane::new(0, 1)?, 10)?;
                 writeln!(
                     out,
-                    "final{};{};0;{};{};5500;{};{}",
+                    "final{};{};0;{};{};{PROBE_MS};{};{}",
                     pass + 1,
                     all.elapsed().as_millis(),
                     id,
@@ -891,7 +1066,7 @@ fn every_slot_is_reused_and_results_keep_input_order() {
         let data = schedule(
             &names,
             width,
-            |i, lane, _| {
+            |i, lane| {
                 assert_eq!(lane.count as usize, route::PORTS as usize / width);
                 // A second wave must start before the slow first probe finishes.
                 if width > 1 && i == 0 {
@@ -925,7 +1100,7 @@ fn aborted_schedule_cannot_return_partial_results() {
         let error = schedule(
             &names,
             width,
-            |_, _, _| {
+            |_, _| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 bail!("start failed")
             },
@@ -948,7 +1123,7 @@ fn launch_failure_cannot_overwrite_comparison_or_change_tickets() {
     let prior = "ALT|3|80,83,85|132,135,140|61,62,63";
     fs::write(&file, prior).unwrap();
     let before = fs::read(dir.join("pool.json")).unwrap();
-    let valid = parse(prior);
+    let valid = parse(&format!("{prior}|80|91|103"));
     for broken in [
         vec![],
         vec![Series::default(); 2],
@@ -962,10 +1137,29 @@ fn launch_failure_cannot_overwrite_comparison_or_change_tickets() {
         assert_eq!(read(&file), prior);
         assert_eq!(fs::read(dir.join("pool.json")).unwrap(), before);
     }
-    let bad = parse("ALT8|2|-1,-1|154,133|69,70");
-    save_comparison(&dir, &mut pool, &names, &[bad, valid], || Ok(())).unwrap();
+    let bad = parse("ALT8|2|-1,-1|154,133|69,70|90|70|110");
+    let complete = [bad, valid];
+    let prior_badge = pool.badge("ALT8");
+    assert!(save_comparison(&dir, &mut pool, &names, &complete, || {
+        bail!("failed to commit active profile")
+    })
+    .is_err());
+    assert_eq!(pool.badge("ALT8"), prior_badge);
+    assert_eq!(read(&file), prior);
+    assert_eq!(fs::read(dir.join("pool.json")).unwrap(), before);
+    save_comparison(&dir, &mut pool, &names, &complete, || Ok(())).unwrap();
     assert_eq!(read(&file).lines().count(), 2);
     assert_ne!(fs::read(dir.join("pool.json")).unwrap(), before);
+    for lane in 2..6 {
+        let mut retry = [complete[1].clone(), complete[1].clone()];
+        retry[0][lane][0] = -1;
+        save_comparison(&dir, &mut pool, &names, &retry, || Ok(())).unwrap();
+        assert!(pool.contains("ALT8"));
+        assert!(!pool.contains("ALT"));
+    }
+    let restored = [complete[1].clone(), complete[1].clone()];
+    save_comparison(&dir, &mut pool, &names, &restored, || Ok(())).unwrap();
+    assert!(!pool.contains("ALT8"));
     for file in ["pool.json", "comparison.txt"] {
         fs::remove_file(dir.join(file)).unwrap();
     }

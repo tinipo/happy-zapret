@@ -13,15 +13,19 @@ fn offline_action(id: &str) -> bool {
             | "prevrows"
             | "nextrows"
             | "settings"
+            | "service"
+            | "monitor"
+            | "selection"
+            | "filters"
+            | "lists"
             | "sample"
             | "motion"
             | "art-motion"
             | "compact"
             | "expand"
             | "small"
-            | "bg0"
-            | "bg1"
-            | "bg2"
+            | "bg-blur"
+            | "bg-black"
             | "art0"
             | "art1"
             | "art2"
@@ -83,6 +87,8 @@ impl Confirmation {
 }
 
 fn message_rows(s: &str, columns: usize) -> Vec<String> {
+    // Even a zero-width view must consume at least one character per line.
+    let columns = columns.max(1);
     let mut rows = Vec::new();
     for line in s.lines() {
         let mut rest = line;
@@ -90,7 +96,7 @@ fn message_rows(s: &str, columns: usize) -> Vec<String> {
             let split = rest[..at]
                 .rfind(' ')
                 .filter(|n| *n > at / 2)
-                .map(|n| n + 1)
+                .map(|n| n.saturating_add(1))
                 .unwrap_or(at);
             rows.push(rest[..split].into());
             rest = &rest[split..];
@@ -98,6 +104,11 @@ fn message_rows(s: &str, columns: usize) -> Vec<String> {
         rows.push(rest.into());
     }
     rows
+}
+
+#[test]
+fn narrow_message_keeps_complete_unicode_characters() {
+    assert_eq!(message_rows("Ёя🙂", 0), ["Ё", "я", "🙂"]);
 }
 
 impl Terminal {
@@ -155,12 +166,9 @@ impl App {
         let rows = message_rows(text, cols);
         let capacity = if mini { 7 } else { 17 };
         let begin = offset.min(rows.len().saturating_sub(1));
-        let end = (begin + capacity).min(rows.len());
+        let end = begin.saturating_add(capacity).min(rows.len());
         c.text(
-            x,
-            18,
-            w - 145,
-            16,
+            (x, 18, w - 145, 16),
             "[ ! ]  сообщение приложения",
             c.accent,
             true,
@@ -170,18 +178,9 @@ impl App {
         c.window_button(w - 106, 7, 38, "min");
         c.window_button(w - 62, 7, 38, "back");
         c.rule(x, 58, w - 2 * x);
-        for (i, s) in rows[begin..end].iter().enumerate() {
-            c.text(
-                x + 3,
-                75 + 23 * i as i32,
-                w - 2 * x - 6,
-                15,
-                s,
-                240,
-                true,
-                false,
-                0,
-            );
+        let visible = rows.iter().skip(begin).take(capacity);
+        for (y, s) in (75..).step_by(23).zip(visible) {
+            c.text((x + 3, y, w - 2 * x - 6, 15), s, 240, true, false, 0);
         }
         c.rule(x, h - 72, w - 2 * x);
         if begin > 0 {
@@ -193,10 +192,7 @@ impl App {
         if self.terminal.stopped && self.work.is_none() && text.contains("ошибка восстановления")
         {
             c.button(
-                x + 106,
-                h - 55,
-                if mini { 146 } else { 244 },
-                36,
+                (x + 106, h - 55, if mini { 146 } else { 244 }, 36),
                 "восстановить",
                 "restore-profile",
                 0,
@@ -218,12 +214,22 @@ impl App {
     }
     fn draw_clock(c: &mut Canvas, stamp: &str) {
         c.fill(277, 16, 104, 28, 0);
-        c.text(279, 20, 100, 14, &stamp[6..], 182, true, false, 0);
+        c.text((279, 20, 100, 14), &stamp[6..], 182, true, false, 0);
     }
     fn has_clock(&self, page: Page) -> bool {
         self.terminal.message.is_none()
             && !self.terminal.zoom
-            && matches!(page, Main | Settings | Updates | Folders | Setup | Support)
+            && matches!(
+                page,
+                Main | Settings
+                    | Updates
+                    | Folders
+                    | Setup
+                    | Support
+                    | Service
+                    | Monitor
+                    | Selection
+            )
     }
     fn reveal_step(&self) -> i32 {
         if self.look.motion {

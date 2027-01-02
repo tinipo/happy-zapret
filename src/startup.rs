@@ -13,12 +13,15 @@ pub(super) struct Launch {
 fn limit(job: &Handle, flags: u32) -> Result<()> {
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = flags;
+    let bytes = u32::try_from(size_of_val(&info))?;
+    // SAFETY: job is live and the pointer and byte count describe the
+    // extended limits structure expected by this information class.
     if unsafe {
         SetInformationJobObject(
             job.0,
             JobObjectExtendedLimitInformation,
-            &info as *const _ as _,
-            size_of_val(&info) as _,
+            (&raw const info).cast(),
+            bytes,
         )
     } == 0
     {
@@ -29,10 +32,15 @@ fn limit(job: &Handle, flags: u32) -> Result<()> {
 // The BAT must not create a child before it belongs to the job. Windows
 // std::process::Child retains the process handle but closes the thread handle.
 fn start_suspended_child(pid: u32) -> Result<()> {
+    // SAFETY: owned handles outlive the enumeration. Thread32First/Next
+    // write to a correctly sized local entry. Only resume a verified owner.
     unsafe {
         let snap = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+        if snap.0 == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).context("нет снимка потоков запуска");
+        }
         let mut entry = THREADENTRY32 {
-            dwSize: size_of::<THREADENTRY32>() as _,
+            dwSize: u32::try_from(size_of::<THREADENTRY32>())?,
             ..Default::default()
         };
         let mut more = Thread32First(snap.0, &mut entry);
@@ -44,7 +52,9 @@ fn start_suspended_child(pid: u32) -> Result<()> {
                     entry.th32ThreadID,
                 ));
                 ensure!(
-                    GetProcessIdOfThread(thread.0) == pid && ResumeThread(thread.0) == 1,
+                    !thread.0.is_null()
+                        && GetProcessIdOfThread(thread.0) == pid
+                        && ResumeThread(thread.0) == 1,
                     "не удалось продолжить запуск"
                 );
                 return Ok(());
@@ -56,16 +66,28 @@ fn start_suspended_child(pid: u32) -> Result<()> {
 }
 impl Launch {
     pub fn spawn(command: &mut Command) -> Result<Self> {
+        // SAFETY: null arguments request a private unnamed job with default ACL.
         let job = Handle(unsafe { CreateJobObjectW(null(), null()) });
         ensure!(!job.0.is_null(), "нет группы для запуска");
         limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
         let mut child = command
             .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
             .spawn()?;
+        // SAFETY: job and child handles remain live until assignment completes.
         if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
             let error = std::io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
+            // A suspended process cannot exit normally. Never wait without
+            // a deadline if Windows rejected the assignment or termination.
+            if let Err(kill) = child.kill() {
+                if child.try_wait()?.is_none() {
+                    bail!("не удалось ограничить запуск ({error}) и завершить процесс ({kill})");
+                }
+            }
+            ensure!(
+                // SAFETY: child still owns the process handle and the wait is bounded.
+                unsafe { WaitForSingleObject(child.as_raw_handle(), 2500) } == WAIT_OBJECT_0,
+                "не удалось подтвердить остановку запуска ({error})"
+            );
             return Err(error).context("не удалось ограничить запуск");
         }
         let launch = Self {
@@ -91,9 +113,14 @@ impl Launch {
         }
     }
     pub fn check(&self, pid: u32) -> Result<()> {
+        // SAFETY: this opens a non-inheritable process handle, owned by Handle.
         let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+        if process.0.is_null() {
+            return Err(std::io::Error::last_os_error()).context("не удалось проверить процесс");
+        }
         let mut member = 0;
         ensure!(
+            // SAFETY: both handles are valid and member is a writable BOOL.
             unsafe { IsProcessInJob(process.0, self.job.0, &mut member) } != 0 && member != 0,
             "процесс запущен другой операцией"
         );
@@ -111,6 +138,8 @@ impl Drop for Launch {
         if self.committed {
             return;
         }
+        // SAFETY: this launch owns the job until after Drop. Accounting
+        // writes only to the correctly sized local record while the job drains.
         unsafe {
             // Wait for the process list to drain before recovery starts.
             if TerminateJobObject(self.job.0, 1) == 0 {
@@ -118,11 +147,14 @@ impl Drop for Launch {
             }
             let start = Instant::now();
             let mut stats = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let Ok(bytes) = u32::try_from(size_of_val(&stats)) else {
+                return;
+            };
             while QueryInformationJobObject(
                 self.job.0,
                 JobObjectBasicAccountingInformation,
-                &mut stats as *mut _ as _,
-                size_of_val(&stats) as _,
+                (&raw mut stats).cast(),
+                bytes,
                 null_mut(),
             ) != 0
                 && stats.ActiveProcesses != 0

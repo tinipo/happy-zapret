@@ -1,13 +1,14 @@
 #[cfg(test)]
 impl Canvas {
     pub fn terminal_capture(&self, name: &str) {
-        unsafe {
+        // SAFETY: this test does not repaint the DIB during the read.
+        // GdiFlush completes the final queued drawing operation first.
+        let pixels = unsafe {
             GdiFlush();
-        }
+            std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize)
+        };
         let mut data = Vec::new();
-        for p in
-            unsafe { std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize) }
-        {
+        for p in pixels {
             let rgb = [
                 ((*p >> 16) & 255) as u8,
                 ((*p >> 8) & 255) as u8,
@@ -66,7 +67,9 @@ fn crisp_frame(points: &[(usize, usize, f32)], w: usize, h: usize) -> Vec<u8> {
             let dy = bottom.min((j + 1) as f32) - top.max(j as f32);
             for i in left as usize..(right.ceil() as usize).min(w) {
                 let dx = right.min((i + 1) as f32) - left.max(i as f32);
-                dst[j * w + i] += alpha * dx * dy;
+                if let Some(pixel) = dst.get_mut(j * w + i) {
+                    *pixel += alpha * dx * dy;
+                }
             }
         }
     }
@@ -86,7 +89,7 @@ impl Canvas {
             self.accent
         }
     }
-    pub fn link_text(&mut self, x: i32, y: i32, w: i32, h: i32, t: &str, id: &str, align: u32) {
+    pub fn link_text(&mut self, (x, y, w, h): (i32, i32, i32, i32), t: &str, id: &str, align: u32) {
         let color = if id.is_empty() {
             128
         } else if self.hot == id {
@@ -95,10 +98,7 @@ impl Canvas {
             247
         };
         self.text(
-            x + 2,
-            y + (h - 20) / 2,
-            w - 4,
-            14,
+            (x + 2, y + (h - 20) / 2, w - 4, 14),
             t,
             color,
             true,
@@ -108,19 +108,23 @@ impl Canvas {
     }
     pub fn link(&mut self, x: i32, y: i32, w: i32, h: i32, t: &str, id: &str) {
         self.target(x, y, w, h, id);
-        self.link_text(x, y, w, h, t, id, 1);
+        self.link_text((x, y, w, h), t, id, 1);
     }
     pub fn primary(&mut self, x: i32, y: i32, w: i32, h: i32, t: &str, id: &str) {
+        // A busy action is a status label. Keep the same dark surface and
+        // light type as the other unavailable buttons, with no hover state.
+        if id.is_empty() {
+            self.button((x, y, w, h), t, "", 0);
+            return;
+        }
         self.target(x, y, w, h, id);
-        let bg = if id.is_empty() {
-            85
-        } else if self.hot == id {
+        let bg = if self.hot == id {
             self.hover_fill()
         } else {
             self.accent
         };
         self.fill(x, y, w, h, bg);
-        self.text(x + 3, y + (h - 21) / 2, w - 6, 15, t, 5, true, true, 1);
+        self.button_text(self.bounds(x, y, w, h), t, 16);
     }
     fn hover_fill(&self) -> u32 {
         if self.accent == WHITE {
@@ -147,10 +151,10 @@ impl Canvas {
         let oy = r.top + ((r.bottom - r.top) - (161. * scale).round() as i32) / 2;
         // Recreate a complete still from the 77 × 23 character grid. No sprites move.
         let offset = (frame % 96) * 23;
-        unsafe {
-            GdiFlush();
-        }
+        // SAFETY: this thread owns the selected DIB and has exclusive access
+        // to its pixels until the loop ends. No GDI calls occur during the loop.
         let bits = unsafe {
+            GdiFlush();
             std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
         };
         for (j, line) in ROWS.iter().skip(offset).take(23).enumerate() {
@@ -177,7 +181,10 @@ impl Canvas {
                         for b in py..(py + side).min(r.bottom).min(self.height) {
                             for a in px..(px + side).min(r.right).min(self.width) {
                                 if a >= 0 && b >= 0 {
-                                    bits[(b * self.width + a) as usize] = 0xffffff;
+                                    if let Some(pixel) = bits.get_mut((b * self.width + a) as usize)
+                                    {
+                                        *pixel = 0xffffff;
+                                    }
                                 }
                             }
                         }

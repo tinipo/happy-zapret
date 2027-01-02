@@ -76,8 +76,11 @@ unsafe extern "system" {
 }
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
+    // SAFETY: ExitProcess is valid on this thread, including during a panic.
     unsafe { ExitProcess(3) }
 }
+// SAFETY: Icon contains only integers and integer arrays. All fields accept
+// zero as an initial value and are populated before registration.
 static mut DATA: Icon = unsafe { core::mem::zeroed() };
 static mut EXE: [u16; 512] = [0; 512];
 static mut WATCH: usize = 0;
@@ -90,10 +93,13 @@ fn wide<const N: usize>(s: &str) -> [u16; N] {
     }
     out
 }
+// SAFETY: called only on the tray thread, which owns DATA and the icon.
 unsafe fn quit() -> ! {
     Shell_NotifyIconW(2, &raw const DATA);
     ExitProcess(0)
 }
+// SAFETY: Windows dispatches this callback on the window's owning thread.
+// The static buffers are initialized before the timer and icon are registered.
 unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
     if msg == 16 {
         quit()
@@ -106,12 +112,18 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         return PAUSED as H;
     }
     if msg == 0x8005 {
-        return (WATCH + 1) as H;
+        return WATCH.saturating_add(1) as H;
     }
     if msg == 0x8002 && matches!(w, 0 | 5 | 15 | 30 | 99) {
         KillTimer(h, 42);
         PAUSED = w;
-        if matches!(w, 5 | 15 | 30) && SetTimer(h, 42, w as u32 * 60000, 0) == 0 {
+        let delay = match w {
+            5 => 300_000,
+            15 => 900_000,
+            30 => 1_800_000,
+            _ => 0,
+        };
+        if delay != 0 && SetTimer(h, 42, delay, 0) == 0 {
             PAUSED = 99;
             return 0;
         }
@@ -122,7 +134,7 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
             return 1;
         }
         // State 3 preserves a manual preference while another application
-        // owns the shortcut. Retry on the existing minute timer, never swap.
+        // owns the shortcut. Retry on the existing monitor timer, never swap.
         let next = if w == 1 && RegisterHotKey(h, 44, 0x4003, 0x4c) == 0 {
             3
         } else {
@@ -133,7 +145,7 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         }
         KillTimer(h, 43);
         WATCH = next;
-        if w != 0 && SetTimer(h, 43, 60000, 0) == 0 {
+        if w != 0 && SetTimer(h, 43, 15_000, 0) == 0 {
             if next == 1 {
                 UnregisterHotKey(h, 44);
             }
@@ -155,6 +167,9 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         (0x8001, 0x205) => "/menu",
         (0x113, _) if w == 42 && matches!(PAUSED, 5 | 15 | 30) => {
             KillTimer(h, 42);
+            // The one-shot timer has expired. Stay paused until the process
+            // actually confirms resume, including when ShellExecute fails.
+            PAUSED = 99;
             "/resume"
         }
         _ => return DefWindowProcW(h, msg, w, l),
@@ -175,24 +190,38 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
     );
     0
 }
+/// Entry point of the standalone Windows x64 notification area process.
+///
+/// # Safety
+/// Called once by the Windows loader on the initial thread. All mutable
+/// globals and window callbacks must stay on that same message loop thread.
 #[no_mangle]
 pub unsafe extern "system" fn entry() -> ! {
     let null = core::ptr::null();
     let i = GetModuleHandleW(null);
-    let len = GetModuleFileNameW(0, (&raw mut EXE).cast(), 512) as usize;
+    let exe_ptr = &raw mut EXE;
+    let len = GetModuleFileNameW(0, exe_ptr.cast(), 512) as usize;
     if len == 0 || len > 490 {
         ExitProcess(1)
     }
-    let mut pos = len;
-    while pos > 0 && EXE[pos - 1] != 92 {
-        pos -= 1
-    }
-    if pos == 0 {
+    // SAFETY: no window or callback exists yet. The exclusive borrow ends
+    // before any other code can use the completed executable path.
+    let exe = &mut *exe_ptr;
+    let Some(pos) = exe
+        .get(..len)
+        .and_then(|path| path.iter().rposition(|&c| c == 92))
+    else {
         ExitProcess(1)
-    }
-    for c in "happy zapret.exe\0".encode_utf16() {
-        EXE[pos] = c;
-        pos += 1
+    };
+    let Some(tail) = exe.get_mut(pos..) else {
+        ExitProcess(1)
+    };
+    let mut destination = tail.iter_mut();
+    for c in "\\happy zapret.exe\0".encode_utf16() {
+        let Some(unit) = destination.next() else {
+            ExitProcess(1)
+        };
+        *unit = c;
     }
     let name = wide::<32>("HappyZapret.Idle");
     let class = Class {
@@ -217,8 +246,12 @@ pub unsafe extern "system" fn entry() -> ! {
     DATA.flags = 7;
     DATA.callback = 0x8001;
     DATA.image = ExtractIconW(i, (&raw const EXE).cast(), 0);
-    for (j, c) in "happy zapret".encode_utf16().enumerate() {
-        DATA.tip[j] = c
+    // Keep an exclusive view of the tooltip only while copying its UTF-16
+    // text, before Shell_NotifyIconW can send another window message.
+    let tip_ptr = &raw mut DATA.tip;
+    let tip = &mut *tip_ptr;
+    for (unit, c) in tip.iter_mut().zip("happy zapret\0".encode_utf16()) {
+        *unit = c;
     }
     if DATA.hwnd == 0 || DATA.image <= 1 || Shell_NotifyIconW(0, &raw const DATA) == 0 {
         ExitProcess(2)

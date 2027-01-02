@@ -3,11 +3,28 @@ mod terminal_tests {
     use super::*;
     include!("terminal_regressions.rs");
     include!("display_tests.rs");
+    include!("renderer_cost.rs");
+    include!("screen_previews.rs");
+    include!("controls_tests.rs");
+    include!("update_center_tests.rs");
     #[test]
     #[ignore = "interactive, read-only UI benchmark"]
     fn native_ui_benchmark() {
         if std::env::var_os("HZ_UI_TEST_RENDERER").is_some() {
-            super::run("").unwrap()
+            let dir = env::temp_dir().join(format!("hz-ui-{}", stamp()));
+            fs::create_dir(&dir).unwrap();
+            LAB_STATE.set(dir.clone()).unwrap();
+            let result = super::run("");
+            fs::remove_dir_all(dir).unwrap();
+            result.unwrap()
+        }
+    }
+    #[test]
+    fn stale_lists_and_bad_rows_never_launch_jobs() {
+        let mut a=app();
+        for id in ["pick42","row17","dir400","row999999999999999999999","dir-4"] {
+            assert!(a.act(null_mut(),id).is_err(),"{id}");
+            assert!(a.work.is_none() && a.selected.is_none());
         }
     }
     fn app() -> App {
@@ -36,7 +53,7 @@ mod terminal_tests {
         let mut a = app();
         for scale in [1., 1.25, 1.5, 2.] {
             for page in [
-                Main, Compact, Settings, Updates, Toast, Details, Diag, Table, Folders, Setup,
+                Main, Compact, Settings, Updates, Toast, Details, Diag, Table, Folders, Setup, Service, Monitor, Selection,
             ] {
                 a.page = page;
                 let (w, h) = page.size();
@@ -57,7 +74,7 @@ mod terminal_tests {
                     );
                     assert_eq!(c.hit(x, y), *id, "scale {scale} at {x},{y}");
                 }
-                if matches!(page, Main | Settings) {
+                if matches!(page, Selection | Settings) {
                     for n in [1, 2, 4] {
                         let id = format!("threads{n}");
                         assert_eq!(width_value(&id), Some(n));
@@ -89,8 +106,10 @@ mod terminal_tests {
         assert!(q.iter().any(|&v| v > 100));
         assert!(p.iter().copied().max() > q.iter().copied().max());
         assert_eq!(q[0], 0);
+        a.render(&mut c, Selection);
+        let selection=c.pixels();
         for y in 481..487 {
-            assert!(after[y * 912 + 267..y * 912 + 399].iter().all(|&p| p == 0))
+            assert!(selection[y * 912 + 267..y * 912 + 399].iter().all(|&p| p == 0))
         }
         assert_eq!(c.hover(), 195);
         c.accent = PALETTE[2];

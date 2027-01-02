@@ -47,6 +47,20 @@ impl App {
             return;
         }
         self.login.mark("подключение проверено");
+        #[cfg(feature="terminal")]
+        if !self.setup && self.terminal.enabled && !self.terminal.offline {
+            // Metadata only. Installations always require a separate user action.
+            if self.terminal.controls.notify_zap && self.terminal.zap_check.is_none()
+                && !self.terminal.controls.signalled_zap {
+                self.terminal.controls.signalled_zap = true;
+                self.check_zap_version();
+            }
+            if self.terminal.controls.notify_tg && self.terminal.tg_check.is_none()
+                && !self.terminal.controls.signalled_tg {
+                self.terminal.controls.signalled_tg = true;
+                self.check_tg_version();
+            }
+        }
         if !self.auto_update || self.setup || self.lookup.is_some() {
             return;
         }
@@ -56,12 +70,14 @@ impl App {
         }
         // Only query release metadata. A hidden startup window may never run an installer.
         self.auto_pending = false;
+        #[cfg(feature = "terminal")]
+        { self.terminal.update_errors[0] = None; }
         self.login.lookup = true;
         self.lookup = Some(thread::spawn(fetch));
     }
     fn poll_login(&mut self) {
-        if self.login.proxy.as_ref().is_some_and(|p| p.is_finished()) {
-            let result = self.login.proxy.take().unwrap().join().ok().flatten();
+        if let Some(job)=self.login.proxy.take_if(|p| p.is_finished()) {
+            let result = job.join().ok().flatten();
             self.tg_status = result.unwrap_or_else(|| "проверка прервана".into());
             self.proxy_fresh = true;
             self.revision = self.revision.wrapping_add(1);

@@ -37,7 +37,7 @@ impl App {
             self.inform(
                 "мониторинг на паузе",
                 "ctrl + alt + L занято",
-                "повтор через минуту · автозамены не будет",
+                "повтор через 15 с · автозамены не будет",
                 8500,
             );
         }
@@ -52,22 +52,60 @@ impl App {
     }
     fn notice_text(&self, c: &mut Canvas, line: &str) {
         if let Some((label, profile)) = line.split_once('\n') {
-            c.text(18, 94, 275, 15, label, 206, true, false, 0);
-            c.text(18, 121, 275, 17, profile, 255, true, true, 0);
+            c.text((18, 94, 275, 15), label, 206, true, false, 0);
+            c.text((18, 121, 275, 17), profile, 255, true, true, 0);
         } else {
-            c.text(18, 105, 275, 16, line, 233, true, false, 0);
+            c.text((18, 105, 275, 16), line, 233, true, false, 0);
         }
     }
     fn inform(&mut self, title: &str, line: &str, hint: &str, duration: u64) {
         self.login.notice = false;
         self.notice = Some([title.into(), line.into(), hint.into()]);
         self.toast = true;
-        self.until = Some(Instant::now() + ms(duration));
+        self.until = Instant::now().checked_add(ms(duration));
         self.revision = self.revision.wrapping_add(1);
     }
-    fn background(&mut self, accept: bool) {
+    fn stale_offer(&mut self, live: Option<search::OfferTicket>) {
+        support::event("пропуск · нет подтверждённого предложения");
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled {
+            self.terminal.controls.offer.clone_from(&live);
+        }
+        // A newly published suggestion can arrive just before an old
+        // queued confirmation is rejected. Keep the new notice visible.
+        if live.is_some() && self.notice_offer == live && self.toast {
+            return;
+        }
+        self.notice_offer = None;
+        self.inform(
+            "нет подтверждённой замены",
+            "профиль не переключён",
+            "проверьте предложение в мониторинге",
+            4500,
+        );
+    }
+
+    fn accept_hotkey(&mut self, signal: isize) {
+        if self.setup || !self.search.enabled || self.search.auto
+            || (self.work.is_some() && self.job != "watch")
+        {
+            return;
+        }
+        let seen = self.notice_offer.as_ref();
+        #[cfg(feature = "terminal")]
+        let seen = seen.or(self.terminal.controls.offer.as_ref());
+        match search::pending_ticket() {
+            Some(t) if t.signal() == signal && seen.is_none_or(|shown| shown == &t) => {
+                self.background(Some(t));
+            }
+            _ => self.stale_offer(search::offer_for_ui(&self.profile.root)),
+        }
+    }
+
+    fn background(&mut self, ticket: Option<search::OfferTicket>) {
+        let accept = ticket.is_some();
         support::event(if accept {
-            "получено ctrl + alt + L"
+            "получено подтверждение замены"
         } else {
             "таймер мониторинга"
         });
@@ -81,12 +119,7 @@ impl App {
             self.revision = self.revision.wrapping_add(1);
             support::event("мониторинг возобновлён");
         }
-        if accept && self.job == "watch" && search::pending().exists() {
-            support::event("подтверждение в очереди");
-            self.accept_queued = true;
-            return;
-        }
-        if self.setup || !self.search.enabled {
+        if self.setup || !self.search.enabled || (accept && self.search.auto) {
             support::event("пропуск · мониторинг выключен");
             return;
         }
@@ -94,13 +127,28 @@ impl App {
             support::event("пропуск · пауза");
             return;
         }
+        if accept && self.job == "watch" && self.work.is_some() {
+            if self.accept_queued.is_none() && !self.watch_failed && cancelled().is_ok() {
+                if search::pending_ticket() != ticket {
+                    self.stale_offer(search::offer_for_ui(&self.profile.root));
+                    return;
+                }
+                support::event("подтверждение в очереди");
+                self.accept_queued = ticket;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return;
+        }
         if self.work.is_some() || self.probing.is_some() {
             support::event("пропуск · идёт другая проверка");
             return;
         }
-        if accept && (self.search.auto || !search::pending().exists()) {
-            support::event("пропуск · нет ручного предложения");
-            return;
+        if accept {
+            let live = search::offer_for_ui(&self.profile.root);
+            if live != ticket {
+                self.stale_offer(live);
+                return;
+            }
         }
         if let Err(e) = cancel::begin() {
             support::failure(&format!("{e:#}"));
@@ -112,20 +160,20 @@ impl App {
         self.operation_started = Instant::now();
         support::job(&self.job);
 
-        STATUS.lock().unwrap().clear();
-        if accept {
+        mailbox(&STATUS).clear();
+        if let Some(t) = &ticket {
             self.inform(
                 "проверяю замену",
-                "текущий профиль активен",
-                "переключение после проверки",
+                &t.name,
+                "смена только при подтверждённом сбое",
                 3500,
             );
         }
         self.work = Some(thread::spawn(move || {
-            if accept {
-                dispatch("accept")
+            if let Some(t) = ticket {
+                dispatch(&t.request())
             } else {
-                search::tick(|sample| *WATCH_SAMPLE.lock().unwrap() = Some(sample))
+                search::tick(|sample| *mailbox(&WATCH_SAMPLE) = Some(sample))
             }
         }));
     }
@@ -140,6 +188,10 @@ impl App {
             });
             self.status = msg.into();
             self.revision = self.revision.wrapping_add(1);
+        } else if msg == "перепроверка · 3 свежих + 2 недавних" {
+            support::event("перепроверка · 3 свежих + 2 недавних");
+        } else if msg == "перепроверка · 5 свежих" {
+            support::event("перепроверка · 5 свежих");
         } else if let Some(name) = msg.strip_prefix("только вручную · ") {
             support::event("компромисс · профиль сохранён");
             self.inform(
@@ -151,6 +203,16 @@ impl App {
         } else if let Some(name) = msg.strip_prefix("замена готова · ") {
             if self.search.auto || !self.search.enabled {
                 return;
+            }
+            if !cfg!(test) {
+                let Some(ticket) = search::pending_ticket().filter(|t| t.name == name) else {
+                    return;
+                };
+                self.notice_offer = Some(ticket.clone());
+                #[cfg(feature = "terminal")]
+                if self.terminal.enabled {
+                    self.terminal.controls.offer = Some(ticket);
+                }
             }
             support::candidate(name, false);
             self.inform(
@@ -182,6 +244,11 @@ impl App {
                 "новый профиль прошёл проверку",
                 3800,
             );
+        } else if self.job == "watch" && msg == "Сеть недоступна · профиль сохранён" {
+            // Periodic offline ticks should not interrupt the user every 15 seconds.
+            self.status = msg.to_owned();
+            self.progress = -1;
+            self.revision = self.revision.wrapping_add(1);
         } else if s.starts_with("-1\n") {
             support::failure(msg);
             #[cfg(feature = "terminal")]
@@ -194,14 +261,25 @@ impl App {
             support::event("ожидание подтверждения");
         } else if msg == "лучшей замены нет" {
             support::event("лучшей замены нет");
-        } else if msg == "соединение восстановилось" {
-            support::event("соединение восстановилось");
+        } else if matches!(msg, "сбой изменился · профиль сохранён" | "соединение восстановилось") {
+            let changed=msg.starts_with("сбой");
+            if changed {support::event("сбой изменился · профиль сохранён")} else {support::event("соединение восстановилось")}
+            self.accept_queued=None;
+            if self.notice_offer.take().is_some() {
+                self.notice=None;
+                self.toast=false;
+                self.until=None;
+            }
+            #[cfg(feature="terminal")]
+            { self.terminal.controls.offer=None; }
+            self.revision=self.revision.wrapping_add(1);
+            self.status=msg.into();
             if self.job != "accept" {
                 return;
             }
             self.inform(
-                "замена не требуется",
-                "соединение восстановилось",
+                if changed {"замена отменена"}else{"замена не требуется"},
+                if changed {"сбой изменился"} else {"соединение восстановилось"},
                 "текущий профиль сохранён",
                 4000,
             );
@@ -224,35 +302,37 @@ impl App {
         }
     }
     fn drain_watch(&mut self) {
-        let sample = WATCH_SAMPLE.lock().unwrap().take();
+        let sample = mailbox(&WATCH_SAMPLE).take();
         if self.search.enabled {
             if let Some(s) = sample {
                 self.apply_watch_sample(&s);
             }
         }
-        let s = std::mem::take(&mut *STATUS.lock().unwrap());
+        let s = std::mem::take(&mut *mailbox(&STATUS));
         if self.search.enabled || matches!(s.lines().next(), Some("-1" | "98" | "99")) {
             self.watch_message(&s);
         }
     }
     fn poll_watch(&mut self) {
         self.drain_watch();
-        if self.work.as_ref().is_some_and(|job| job.is_finished()) {
-            let result = self
-                .work
-                .take()
-                .unwrap()
-                .join()
+        if let Some(job)=self.work.take_if(|job|job.is_finished()) {
+            let result=job.join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("проверка прервана")));
             self.drain_watch();
+            let already_reported = self.watch_failed;
             self.watch_failed |= result.is_err();
+            if self.watch_failed || !self.search.enabled || self.search.auto || cancelled().is_err() {
+                self.accept_queued = None;
+            }
+            if self.notice_offer.is_some() && self.notice_offer != search::pending_ticket() {
+                self.notice_offer = None;
+            }
             support::outcome(
                 &self.job,
                 !self.watch_failed,
                 self.operation_started.elapsed(),
             );
             if let Err(e) = result {
-                support::failure(&format!("{e:#}"));
                 let details = format!("{e:#}");
                 log(home().join("watch.log"), &details);
                 #[cfg(feature = "terminal")]
@@ -262,8 +342,8 @@ impl App {
                 }
                 if e.is::<cancel::Cancelled>() {
                     self.status = "Подбор отменён".into();
-                } else if self.search.enabled {
-                    self.inform("замена не выполнена", "ошибка проверки", &details, 5000)
+                } else if !already_reported && self.search.enabled {
+                    self.watch_message(&format!("-1\n{details}"));
                 }
             }
             if let Ok(p) = Profile::load() {
@@ -284,6 +364,36 @@ impl App {
         }
     }
 }
+#[test]
+#[cfg(feature = "terminal")]
+fn watch_allows_only_one_confirmation_and_keeps_mode_controls_locked() {
+    let mut a = App::new(false);
+    a.terminal.enabled = true;
+    a.terminal.controls.offer = Some(search::OfferTicket::preview("ALT7"));
+    a.search.enabled = true;
+    a.search.auto = false;
+    a.work = Some(thread::spawn(|| Ok(())));
+    a.job = "watch".into();
+    let clickable = |a: &App, id: &str| {
+        let mut c = Canvas::scaled(912, 608, 1.);
+        assert!(a.offer_row(&mut c, 220));
+        c.hits.iter().any(|(_, action)| action == id)
+    };
+    assert!(clickable(&a, "offer-apply"));
+    assert!(!clickable(&a, "offer-decline"));
+    for action in ["mode-manual", "mode-auto", "swap-mode", "offer-decline"] {
+        assert!(a.action_blocked(action));
+    }
+    a.accept_queued = a.terminal.controls.offer.clone();
+    assert!(!clickable(&a, "offer-apply"));
+    a.terminal.controls.offer = Some(search::OfferTicket::preview("ALT9"));
+    assert!(!clickable(&a, "offer-apply"));
+    assert_eq!(a.accept_queued.take().unwrap().name, "ALT7");
+    a.job = "accept".into();
+    assert!(!clickable(&a, "offer-apply"));
+    a.work.take().unwrap().join().unwrap().unwrap();
+}
+
 #[test]
 fn monitor_updates_main_without_notification() {
     let mut a = App::new(true);
@@ -325,7 +435,7 @@ fn compromise_is_informational_and_cancellation_is_not_a_failure() {
     a.watch_message("100\nтолько вручную · ALT7\n");
     let notice = a.notice.take().unwrap();
     assert!(notice[1].contains("ALT7") && !notice[2].contains("ctrl"));
-    assert!(!a.accept_queued);
+    assert!(a.accept_queued.is_none());
     a.watch_message("98\nЗавершаю запущенные процессы\n");
     assert_eq!(a.status, "Завершаю запущенные процессы");
     a.watch_message("99\nВосстанавливаю предыдущий профиль\n");
@@ -333,6 +443,26 @@ fn compromise_is_informational_and_cancellation_is_not_a_failure() {
     a.watch_message("-1\nПодбор отменён\n");
     assert!(a.notice.is_none());
     assert_eq!(a.status, "Подбор отменён");
+}
+#[test]
+fn offline_periodic_checks_do_not_open_repeating_toasts() {
+    let mut a=App::new(true);
+    a.job="watch".into();
+    a.toast=false;
+    a.notice=None;
+    a.watch_message("-1\nСеть недоступна · профиль сохранён\n");
+    assert!(a.watch_failed && !a.toast && a.notice.is_none());
+    assert_eq!(a.progress, -1);
+}
+#[test]
+fn changed_outage_discards_old_offer_without_announcing_recovery(){
+    let mut a=App::new(true);
+    a.job="accept".into();
+    a.notice_offer=Some(search::OfferTicket::preview("ALT4"));
+    a.accept_queued=a.notice_offer.clone();
+    a.watch_message("100\nсбой изменился · профиль сохранён\n");
+    assert!(a.notice_offer.is_none() && a.accept_queued.is_none());
+    assert_eq!(a.notice.as_ref().unwrap()[1],"сбой изменился");
 }
 #[test]
 fn replacement_notice() {

@@ -11,18 +11,82 @@ fn median(mut t: Vec<u128>) -> u128 {
 #[ignore = "synthetic timing benchmark, no live profiles"]
 fn offline_benchmark() -> Result<()> {
     let names: Vec<_> = (0..15).map(|i| format!("ALT{i}")).collect();
+    // Same deterministic data and per-finalist work in both schedulers.
+    let series = |n: usize| -> Series {
+        std::array::from_fn(|i| match i {
+            0..=2 => vec![110; n],
+            3..=5 => vec![110],
+            _ => vec![],
+        })
+    };
+    let timed = |n| {
+        if n == 10 {
+            thread::sleep(ms(40));
+        }
+        Ok(series(n))
+    };
+    let mut runs = [vec![], vec![], vec![]];
+    for run in 0..5 {
+        for step in 0..3 {
+            let k = (run + step) % 3;
+            let width = [1, 2, 4][k];
+            let mut rows = vec![series(3); 3];
+            let started = Instant::now();
+            let top = if width == 1 {
+                None
+            } else {
+                Some(parallel_final(
+                    &names[..3],
+                    &mut rows,
+                    width,
+                    |_, _, _| timed(10),
+                    |_, _| {},
+                )?)
+            };
+            let id = finish_contest(&mut rows, false, top, |_, n, _| timed(n))?;
+            runs[k].push(started.elapsed().as_micros());
+            assert_eq!(id, 0);
+            assert_eq!(rows[0][0].len(), 13);
+        }
+    }
+    for (width, times) in [1, 2, 4].into_iter().zip(runs) {
+        println!("final x{width}, 5 runs, median us: {}", median(times));
+    }
+    if let Some(path) = env::var_os("HZ_LATEST_ROWS") {
+        for line in fs::read_to_string(path)?.lines() {
+            let mut s = parse(line);
+            if s[0].len() < 10 {
+                continue;
+            }
+            let name = line.split('|').next().unwrap();
+            let last = ProfileStats::new(&s).score;
+            for values in &mut s[..3] {
+                values.truncate(10);
+            }
+            for values in &mut s[3..] {
+                values.truncate(1);
+            }
+            println!(
+                "replay {name} score 10={} last={last}",
+                ProfileStats::new(&s).score
+            );
+        }
+    }
     let test = parse("ALT|3|110,120,125|130,140,135|50,54,51");
-    let probe = |i: usize, _: route::Lane, _: u64, _: &cancel::Token| {
+    let probe = |i: usize, _: route::Lane, _: &cancel::Token| {
         thread::sleep(ms(if i == 14 { 105 } else { 12 }));
         Ok(test.clone())
     };
     let dir = env::temp_dir().join(format!("hz-bench-{}", stamp()));
     fs::create_dir(&dir)?;
     let fifo: Vec<_> = (0..names.len()).collect();
-    let mut times = queue::Timings::default();
+    fs::write(dir.join(".managed"), "rust")?;
+    let root = dir.join("zapret");
+    let mut times = queue::Timings::load(&root);
     let first = queue::run(&names, 2, &fifo, probe, |_, _, _, _| Ok(None), |_, _| {})?;
-    times.save(&dir, &names, &first.elapsed)?;
-    let learned = queue::Timings::load(&dir).order(&names, &[]);
+    times.save(&names, &first.elapsed)?;
+    let learned = queue::Timings::load(&root).order(&names, &[]);
+    fs::remove_file(dir.join(".managed"))?;
     fs::remove_file(dir.join("probe-times.json"))?;
     fs::remove_dir(dir)?;
     assert_eq!(learned[0], 14);
@@ -63,7 +127,7 @@ fn offline_benchmark() -> Result<()> {
             &names[..3],
             2,
             &[0, 1, 2],
-            |i, _, _, _| {
+            |i, _, _| {
                 if i < 2 {
                     gate.wait();
                 }
@@ -105,7 +169,7 @@ fn offline_benchmark() -> Result<()> {
         for j in [run % 2, 1 - run % 2] {
             let time = Instant::now();
             let candidates = &names[..2];
-            let work = |i: usize, _: route::Lane, _: u64, token: &cancel::Token| {
+            let work = |i: usize, _: route::Lane, token: &cancel::Token| {
                 token.wait(ms(if i == 0 { 220 } else { 15 }))?;
                 Ok(test.clone())
             };

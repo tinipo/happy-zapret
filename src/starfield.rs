@@ -16,10 +16,19 @@ const STARS: &str = include_str!("../assets/stars.txt");
 impl Canvas {
     pub fn starfield(&self, x: i32, y: i32, width: i32, t: f64) {
         // Keep the projection clipped to the art slot, independent of the window DPI.
-        let (x, y, w, h) = (self.z(x), self.z(y), self.z(width), self.z(width * 5 / 6));
+        let (x, y, w, h) = (
+            self.z(x),
+            self.z(y),
+            self.z(width),
+            self.z(width.saturating_mul(5) / 6),
+        );
+        if w <= 0 || h <= 0 || w > self.width || h > self.height {
+            return;
+        }
         let scale = w as f64 / 211.;
         let mut lines = STARS.lines();
-        let cells: [&[u8]; 23] = std::array::from_fn(|_| lines.next().unwrap().as_bytes());
+        let cells: [&[u8]; 23] =
+            std::array::from_fn(|_| lines.next().unwrap_or_default().as_bytes());
         let (flare, rest) = cells.split_at(13);
         let (spark, glint) = rest.split_at(7);
         let mut seed = 74191u32;
@@ -27,6 +36,8 @@ impl Canvas {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed as f64 / 4294967296.
         };
+        // SAFETY: finish pending GDI operations on this UI thread before
+        // drawing the star pixels directly into the DIB.
         unsafe {
             GdiFlush();
         }
@@ -46,17 +57,16 @@ impl Canvas {
                     for v in 0..unit.round().max(1.) as i32 {
                         for u in 0..unit.round().max(1.) as i32 {
                             let (a, b) = (dx + u, dy + v);
-                            if a >= 0
-                                && b >= 0
-                                && a < w
-                                && b < h
-                                && x + a >= 0
-                                && y + b >= 0
-                                && x + a < self.width
-                                && y + b < self.height
+                            let (sx, sy) = (x.saturating_add(a), y.saturating_add(b));
+                            if (0..w).contains(&a)
+                                && (0..h).contains(&b)
+                                && (0..self.width).contains(&sx)
+                                && (0..self.height).contains(&sy)
                             {
+                                // SAFETY: both coordinates are clipped to the
+                                // canvas and try_scaled checked width * height.
                                 unsafe {
-                                    let p = self.bits.add(((y + b) * self.width + x + a) as usize);
+                                    let p = self.bits.add((sy * self.width + sx) as usize);
                                     *p = (*p).max(gray(light));
                                 }
                             }
@@ -151,8 +161,7 @@ fn starfield_preview() {
     for i in 0..80 {
         c.start();
         c.starfield(0, 0, 211, i as f64 / 10.);
-        let pixels = unsafe { std::slice::from_raw_parts(c.bits, (c.width * c.height) as usize) };
-        let frame: Vec<u8> = pixels.iter().map(|p| (p & 255).max(17) as u8).collect();
+        let frame: Vec<u8> = c.pixels().into_iter().map(|p| p.max(17)).collect();
         assert_ne!(previous, frame);
         assert!(frame.iter().filter(|x| **x > 100).count() > 60);
         previous = frame;
@@ -162,8 +171,12 @@ fn starfield_preview() {
 #[cfg(test)]
 impl Canvas {
     pub fn inside(&self, left: i32, top: i32, right: i32, bottom: i32) -> bool {
-        let px =
-            unsafe { std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize) };
+        // SAFETY: flush batched drawing first and hold a read-only view for
+        // this check. No concurrent access to the UI thread's DIB.
+        let px = unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize)
+        };
         let (l, t, r, b) = (self.z(left), self.z(top), self.z(right), self.z(bottom));
         px.iter().enumerate().all(|(i, v)| {
             *v == 0

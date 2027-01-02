@@ -1,39 +1,66 @@
 use super::*;
 use std::collections::BTreeMap;
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
 // Keys are installed profile names. Timing is only a scheduling hint: no
 // admission, result order, shortlist or tie-breaking depends on this file.
-#[derive(Default)]
-pub(super) struct Timings(BTreeMap<String, u64>);
+pub(super) struct Timings {
+    path: P,
+    times: BTreeMap<String, u64>,
+}
 impl Timings {
-    pub fn load(dir: &Path) -> Self {
-        Self(serde_json::from_str(&read(dir.join("probe-times.json"))).unwrap_or_default())
+    pub fn load(root: &Path) -> Self {
+        // Keep per-build data beside the managed copy. Older builds stored it
+        // inside zapret. Read that file once without replacing or deleting it.
+        let dir = root
+            .parent()
+            .filter(|dir| dir.join(".managed").is_file())
+            .map(Path::to_owned)
+            .unwrap_or_else(vault);
+        let path = dir.join("probe-times.json");
+        let text = if path.exists() {
+            read(&path)
+        } else {
+            read(root.join("probe-times.json"))
+        };
+        Self {
+            path,
+            times: serde_json::from_str(&text).unwrap_or_default(),
+        }
     }
     pub fn order(&self, names: &[String], preferred: &[String]) -> Vec<usize> {
-        let mut order: Vec<_> = (0..names.len()).collect();
-        order.sort_by_key(|&i| {
-            let priority = preferred
-                .iter()
-                .position(|v| v == &names[i])
-                .unwrap_or(usize::MAX);
-            let delay = self
-                .0
-                .get(short(&names[i]))
-                .copied()
-                .unwrap_or(0)
-                .min(120_000);
-            (priority, std::cmp::Reverse(delay))
-        });
-        order
+        let mut order: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let priority = preferred
+                    .iter()
+                    .position(|v| v == name)
+                    .unwrap_or(usize::MAX);
+                let delay = self
+                    .times
+                    .get(short(name))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(120_000);
+                (priority, std::cmp::Reverse(delay), i)
+            })
+            .collect();
+        order.sort_unstable();
+        order.into_iter().map(|(_, _, i)| i).collect()
     }
-    pub fn save(&mut self, dir: &Path, names: &[String], elapsed: &[u64]) -> Result<()> {
+    pub fn save(&mut self, names: &[String], elapsed: &[u64]) -> Result<()> {
+        ensure!(names.len() == elapsed.len(), "неполные данные расписания");
         for (name, &time) in names.iter().zip(elapsed) {
             if time > 0 {
-                self.0.insert(short(name).to_string(), time.min(120_000));
+                self.times
+                    .insert(short(name).to_string(), time.min(120_000));
             }
         }
-        atomic(dir.join("probe-times.json"), serde_json::to_vec(&self.0)?)
+        atomic(self.path.clone(), serde_json::to_vec(&self.times)?)
     }
 }
 
@@ -44,13 +71,13 @@ pub(super) struct Batch {
 }
 
 // The caller drains the channel while the workers continue to acquire jobs.
-// Only the assignment cursor and the small rolling history share a lock.
+// An atomic ticket reserves a single immutable (profile, output index) pair.
 // A confirmation runs in the same lane as its probe, never on a borrowed lane.
 pub(super) fn run(
     names: &[String],
     width: usize,
     order: &[usize],
-    probe: impl Fn(usize, route::Lane, u64, &cancel::Token) -> Result<Series> + Sync,
+    probe: impl Fn(usize, route::Lane, &cancel::Token) -> Result<Series> + Sync,
     confirm: impl Fn(usize, route::Lane, &Series, &cancel::Token) -> Result<Option<Series>> + Sync,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Batch> {
@@ -63,7 +90,10 @@ pub(super) fn run(
         elapsed: vec![0; names.len()],
         found: None,
     };
-    let jobs = Mutex::new((0usize, Vec::<i32>::new()));
+    let jobs = AtomicUsize::new(0);
+    // Serialise only the decision. Publish the stop before releasing the guard
+    // so a simultaneous runner-up cannot start another set of live probes.
+    let deciding = Mutex::new(());
     let token = cancel::USER.child();
     thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -71,63 +101,91 @@ pub(super) fn run(
         for slot in 0..width.min(names.len()) {
             let lane = route::Lane::new(slot, width)?;
             let (jobs, tx, token, probe, confirm) = (&jobs, tx.clone(), &token, &probe, &confirm);
-            handles.push(scope.spawn(move || {
+            let deciding = &deciding;
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                let abort = |e: anyhow::Error| {
+                    let first = token.stop();
+                    if first || !e.is::<cancel::Cancelled>() {
+                        let _ = tx.send(Err((first, e)));
+                    }
+                };
                 let work = || -> Result<()> {
                     loop {
                         token.check()?;
-                        let (i, retry) = {
-                            let mut q = jobs.lock().unwrap();
-                            if q.0 == order.len() || token.stopped() {
-                                return Ok(());
-                            }
-                            let i = order[q.0];
-                            q.0 += 1;
-                            (i, retry_budget(&q.1))
+                        let Some(&i) = order.get(jobs.fetch_add(1, Ordering::Relaxed)) else {
+                            return Ok(());
                         };
                         token.check()?;
                         let started = Instant::now();
-                        let sample = probe(i, lane, retry, token)
-                            .with_context(|| short(&names[i]).to_owned())?;
-                        let elapsed = started.elapsed().as_millis().max(1) as u64;
+                        let name = names.get(i).context("неверный индекс профиля")?;
+                        let sample =
+                            probe(i, lane, token).with_context(|| short(name).to_owned())?;
+                        let elapsed = u64::try_from(started.elapsed().as_millis().max(1))?;
                         token.check()?;
-                        if score(&sample) >= 0 {
-                            let latency = med(&sample[0]).max(med(&sample[1]));
-                            jobs.lock().unwrap().1.push(latency);
-                        }
-                        let found = confirm(i, lane, &sample, token)?;
+                        let decision = deciding
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("ошибка подтверждения"))?;
+                        token.check()?;
+                        let found = match cancel::worker(|| confirm(i, lane, &sample, token)) {
+                            Ok(found) => found,
+                            Err(e) => {
+                                // Stop before releasing the decision lock, including
+                                // on a panic. No runner-up may begin confirmation.
+                                abort(e);
+                                return Ok(());
+                            }
+                        };
                         let stop = found.is_some();
                         if stop && !token.stop() {
                             return Ok(());
                         }
+                        drop(decision);
                         if tx.send(Ok((i, sample, elapsed, found))).is_err() || stop {
                             return Ok(());
                         }
                     }
                 };
-                if let Err(e) = work() {
-                    if token.stop() {
-                        let _ = tx.send(Err(e));
-                    }
+                if let Err(e) = cancel::worker(work) {
+                    abort(e);
                 }
-            }))
+            });
+            handles.push(worker.inspect_err(|_| {
+                token.stop();
+            })?);
         }
         drop(tx);
-        let mut count = 0;
+        let mut count = 0usize;
         let mut failure = None;
         for message in rx {
             match message {
                 Ok((i, sample, elapsed, found)) => {
-                    result.samples[i] = sample;
-                    result.elapsed[i] = elapsed;
-                    count += 1;
+                    let Some((output, duration)) =
+                        result.samples.get_mut(i).zip(result.elapsed.get_mut(i))
+                    else {
+                        token.stop();
+                        bail!("неверный индекс результата");
+                    };
+                    *output = sample;
+                    *duration = elapsed;
+                    count = count.checked_add(1).context("переполнение очереди")?;
                     if let Some(old) = found {
                         result.found.get_or_insert((i, old));
                     }
                     if !token.stopped() && cancelled().is_ok() {
-                        progress(count, i)
+                        if let Err(error) = cancel::worker(|| {
+                            progress(count, i);
+                            Ok(())
+                        }) {
+                            token.stop();
+                            failure.get_or_insert(error);
+                        }
                     }
                 }
-                Err(e) => failure = Some(e),
+                Err((first, e)) => {
+                    if first || failure.is_none() {
+                        failure = Some(e);
+                    }
+                }
             }
         }
         for worker in handles {
@@ -146,4 +204,39 @@ pub(super) fn run(
         Ok(())
     })?;
     Ok(result)
+}
+
+#[test]
+fn failed_progress_stops_sibling_without_cancelling_parent() -> Result<()> {
+    let both_ready = std::sync::Barrier::new(2);
+    let interrupted = std::sync::atomic::AtomicBool::new(false);
+    let result = run(
+        &["a".into(), "b".into()],
+        2,
+        &[0, 1],
+        |i, _, token| {
+            both_ready.wait();
+            if i == 1 {
+                let wait = token.wait(ms(3000));
+                interrupted.store(wait.is_err(), Ordering::Release);
+                wait?;
+            }
+            Ok(Series::default())
+        },
+        |_, _, _, _| Ok(None),
+        |_, _| panic!("progress"),
+    );
+    assert!(result.is_err());
+    assert!(interrupted.load(Ordering::Acquire));
+    cancel::USER.check()
+}
+
+#[test]
+fn partial_schedule_never_overwrites_known_timings() {
+    let mut hints = Timings {
+        path: P::new(),
+        times: BTreeMap::new(),
+    };
+    assert!(hints.save(&["a".into(), "b".into()], &[123]).is_err());
+    assert!(hints.times.is_empty());
 }

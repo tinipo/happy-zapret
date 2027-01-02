@@ -1,0 +1,5 @@
+# Embed the same text and font notices on all build hosts.
+assets/*.txt text eol=lf
+assets/*.ttf binary
+assets/*.ico binary
+docs/*.png binary

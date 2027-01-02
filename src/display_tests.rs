@@ -16,7 +16,7 @@ fn desktop_readability_matrix() {
     a.timer = CheckTimer::Done(14);
     a.auto = true;
     a.search.enabled = false;
-    a.glass = 2;
+    a.look.background = Background::Black;
     a.look.compact = false;
     a.can_blur = true;
     let mut audit = String::new();

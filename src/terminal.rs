@@ -3,6 +3,8 @@ include!("terminal_tests.rs");
 include!("terminal_interaction.rs");
 include!("terminal_views.rs");
 include!("support_ui.rs");
+include!("controls.rs");
+include!("update_center.rs");
 
 const PALETTE: [u32; 8] = [
     WHITE, 0x193f1ca, 0x1cefe78, 0x19ed3ff, 0x1c1abff, 0x1ff9bc5, 0x1ff9772, 0x1ffda7c,
@@ -55,6 +57,7 @@ fn latency_bar(
 }
 #[derive(Default)]
 struct Terminal {
+    controls: Controls,
     report_status: String,
     clear_armed: Option<Instant>,
     enabled: bool,
@@ -67,6 +70,7 @@ struct Terminal {
     zap_status: String,
     tg_status: String,
     upgrade_zap: bool,
+    upgrade_tg: Option<String>,
     pending: Option<Confirmation>,
     stopped: bool,
     unknown: bool,
@@ -100,16 +104,20 @@ impl Terminal {
         } else {
             "ошибка проверки".to_string()
         };
-        let component = ["happy zapret", "zapret", "tgwsproxy"][index];
+        let names = ["happy zapret", "zapret", "tgwsproxy"];
+        let Some((component, slot)) = names.get(index).zip(self.update_errors.get_mut(index))
+        else {
+            return short;
+        };
         let details = format!("{component} · {short}\n{e:#}");
         #[cfg(not(test))]
         log(home().join("watch.log"), &details.replace('\n', " · "));
-        self.update_errors[index] = Some(details);
+        *slot = Some(details);
         short
     }
     fn poll(&mut self) {
-        if self.zap_check.as_ref().is_some_and(|t| t.is_finished()) {
-            let res = self.zap_check.take().unwrap().join();
+        if let Some(check) = self.zap_check.take_if(|t| t.is_finished()) {
+            let res = check.join();
             self.upgrade_zap = false;
             self.zap_status = match res {
                 Ok(Ok(v)) if !v.is_empty() => {
@@ -120,9 +128,14 @@ impl Terminal {
                 failure => self.failure(1, failure),
             }
         }
-        if self.tg_check.as_ref().is_some_and(|t| t.is_finished()) {
-            self.tg_status = match self.tg_check.take().unwrap().join() {
-                Ok(Ok(text)) => text,
+        if let Some(check) = self.tg_check.take_if(|t| t.is_finished()) {
+            self.upgrade_tg = None;
+            self.tg_status = match check.join() {
+                Ok(Ok(tag)) if !tag.is_empty() => {
+                    self.upgrade_tg = Some(tag.clone());
+                    format!("доступна {tag}")
+                }
+                Ok(Ok(_)) => "актуально".into(),
                 failure => self.failure(2, failure),
             }
         }
@@ -133,7 +146,7 @@ impl Terminal {
         Ok(())
     }
     fn readable(color: u32) -> u32 {
-        // Blend dark picks toward white until text remains legible over glass.
+        // Blend dark picks toward white until text remains legible on transparent backgrounds.
         let rgb = [(color >> 16) & 255, (color >> 8) & 255, color & 255];
         let l = (rgb[0] * 213 + rgb[1] * 715 + rgb[2] * 72) / 1000;
         if l >= 160 {
@@ -153,6 +166,21 @@ fn thread_label(active: usize, n: usize) -> String {
         format!(" ×{n} ")
     }
 }
+fn action_hint(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "threads1" => "по одному профилю за раз",
+        "threads2" => "до двух профилей одновременно",
+        "threads4" => "до четырёх профилей одновременно",
+        "scan" => "во время подбора возможны перерывы связи",
+        "connected" => "текущий профиль работает до смены",
+        "check" => "замерить задержку текущего профиля",
+        "folders" => "выбрать папку с исходной сборкой zapret",
+        "root" => "открыть рабочую копию в проводнике",
+        "clear_pool" => "вернуть скрытые профили в подбор",
+        "enlarge" => "открыть рисунок и просмотреть кадры",
+        _ => return None,
+    })
+}
 fn width_value(id: &str) -> Option<usize> {
     match id {
         "threads1" => Some(1),
@@ -164,6 +192,7 @@ fn width_value(id: &str) -> Option<usize> {
 impl App {
     fn start_terminal(&mut self) {
         self.terminal.enabled = true;
+        self.load_update_choices(&home());
         if !self.setup {
             self.refresh_running_state();
         }
@@ -184,6 +213,22 @@ impl App {
         let current = active(&self.profile.root);
         self.terminal.stopped = matches!(current, Ok(None));
         self.terminal.unknown = current.is_err();
+        if !cfg!(test) && !self.setup && !self.terminal.offline {
+            self.terminal.controls.paused = pause_state() != 0;
+            self.terminal.controls.managed = current.ok().flatten().is_some_and(isolate::managed);
+            self.terminal.controls.offer = search::offer_for_ui(&self.profile.root);
+        }
+    }
+    fn check_zap_version(&mut self) {
+        self.sync_zap_version(version(&self.profile.root));
+        self.terminal.update_errors[1]=None;
+        self.terminal.zap_status = "проверка…".into();
+        self.terminal.upgrade_zap = false;
+        let current = self.version.clone();
+        self.terminal.zap_check = Some(thread::spawn(move || {
+            let (v, _) = latest()?;
+            Ok(if newer(&v, &current) {v} else {String::new()})
+        }));
     }
     fn terminal_action(&mut self, h: HWND, id: &str) -> Result<bool> {
         if let Some((_, offset)) = &mut self.terminal.message {
@@ -209,6 +254,7 @@ impl App {
         if self.terminal.pending.take().is_some() && id == "close" {
             return Ok(true);
         }
+        if self.controls_action(id)? { return Ok(true); }
         if id.starts_with("support-") || self.page == Support && id == "close" {
             self.report_action(id)?;
             return Ok(true);
@@ -229,9 +275,8 @@ impl App {
         if self.look.motion
             && (matches!(
                 id,
-                "bg0"
-                    | "bg1"
-                    | "bg2"
+                "bg-blur"
+                    | "bg-black"
                     | "art0"
                     | "art1"
                     | "art2"
@@ -242,7 +287,7 @@ impl App {
                     | "watch-toggle"
                     | "swap-mode"
                     | "compact"
-                    | "auto_update"
+                    | "auto"
                     | "tg_start"
             ) || id.starts_with("color-"))
         {
@@ -277,6 +322,8 @@ impl App {
                 choose.rgbResult = (self.terminal.color & 0xffffff).swap_bytes() >> 8;
                 choose.lpCustColors = swatches.as_mut_ptr();
                 choose.Flags = CC_RGBINIT | CC_FULLOPEN;
+                // SAFETY: ChooseColorW is synchronous. The sized structure and its
+                // writable buffer of 16 COLORREFs outlive the modal dialog.
                 if unsafe { ChooseColorW(&mut choose) } != 0 {
                     self.terminal
                         .save_color((choose.rgbResult.swap_bytes() >> 8) | 0x1000000)?;
@@ -315,51 +362,26 @@ impl App {
                 self.style_action(id)?;
             }
             "zap-releases" => open("https://github.com/Flowseal/zapret-discord-youtube/releases"),
-            "lookup" => {
-                self.terminal.update_errors[0] = None;
-                return Ok(false);
+            "lookup" | "check-zap" | "check-tg" | "check-all" => {
+                self.check_components(self.requested_updates(id))?;
             }
-            "check-zap" | "check-tg" | "check-all" => {
-                if id == "check-all" {
-                    self.terminal.update_errors[0] = None;
-                }
-                if id != "check-tg" {
-                    self.terminal.update_errors[1] = None;
-                }
-                if id != "check-zap" {
-                    self.terminal.update_errors[2] = None;
-                }
-                if self.terminal.zap_check.is_none()
-                    && self.terminal.tg_check.is_none()
-                    && self.lookup.is_none()
-                {
-                    cancel::begin()?;
-                }
-                if id != "check-tg" && self.terminal.zap_check.is_none() {
-                    self.terminal.zap_status = "проверка…".into();
-                    self.terminal.upgrade_zap = false;
-                    let current = self.version.clone();
-                    self.terminal.zap_check = Some(thread::spawn(move || {
-                        let (v, _) = latest()?;
-                        Ok(if newer(&v, &current) {
-                            v
-                        } else {
-                            String::new()
-                        })
-                    }));
-                }
-                if id != "check-zap" && self.terminal.tg_check.is_none() {
-                    self.terminal.tg_status = "проверка…".into();
-                    self.terminal.tg_check = Some(thread::spawn(|| tg_release_cached(false)));
-                }
-                if id == "check-all" && self.lookup.is_none() {
-                    self.terminal.app_status = "проверяю версию…".into();
-                    self.lookup = Some(thread::spawn(latest_app_tag))
+            "update-tg" => {
+                if self.terminal.upgrade_tg.is_some() && self.login.proxy.is_none() {
+                    self.launch("update-tg");
                 }
             }
             "latest" => {
-                self.terminal.upgrade_zap = false;
-                self.terminal.zap_status.clear();
+                self.sync_zap_version(version(&self.profile.root));
+                if self.terminal.upgrade_zap && self.terminal.zap_check.is_none() {
+                    self.launch("latest");
+                } else {
+                    self.check_components([false, true, false])?;
+                }
+            }
+            "updates" => {
+                if !self.terminal.offline && !cfg!(test) && self.work.is_none() {
+                    self.sync_zap_version(version(&self.profile.root));
+                }
                 return Ok(false);
             }
             _ if id == "rating" || id.starts_with("bar") || id.starts_with("metric-open") => {
@@ -426,7 +448,6 @@ impl App {
         if (!self.look.animate_art && !self.terminal.zoom)
             || self.look.art >= 2
             || self.terminal.still.is_some()
-            || (page == Main && self.release.is_some() && !self.terminal.zoom)
         {
             return None;
         }
@@ -457,19 +478,16 @@ impl App {
     }
     fn show_frames(&self, c: &mut Canvas) {
         c.link(30, 10, 90, 38, "← назад", "art-back");
-        c.text(140, 17, 320, 16, "кадры", 255, true, true, 0);
+        c.text((140, 17, 320, 16), "кадры", 255, true, true, 0);
         c.rule(34, 60, 844);
         self.art_options(c, 300, 67, false);
         self.paint_slot(c, self.page);
         c.rule(34, 544, 844);
         self.frame_counter(c);
         if self.frame_count() > 1 {
-            c.button(365, 558, 42, 34, "←", "frame-", 0);
+            c.button((365, 558, 42, 34), "←", "frame-", 0);
             c.button(
-                414,
-                558,
-                84,
-                34,
+                (414, 558, 84, 34),
                 if self.terminal.still.is_some() {
                     "пуск"
                 } else {
@@ -478,7 +496,7 @@ impl App {
                 "freeze",
                 0,
             );
-            c.button(505, 558, 42, 34, "→", "frame+", 0);
+            c.button((505, 558, 42, 34), "→", "frame+", 0);
         }
         c.primary(770, 558, 108, 34, "готово", "art-back")
     }
@@ -499,6 +517,7 @@ impl App {
             Compact => self.terminal_mini(c),
             Settings => self.terminal_settings(c),
             Support => self.report_page(c),
+            Service | Monitor | Selection => self.controls_page(c, page),
             Updates => self.terminal_updates(c),
             Setup => self.terminal_setup(c),
             Folders => self.terminal_folders(c),
@@ -512,10 +531,7 @@ impl App {
         let (left, h) = if mini { (18, 48) } else { (34, 60) };
         c.icon(left, (h - 26) / 2, 26);
         c.text(
-            left + if mini { 29 } else { 34 },
-            (h - 23) / 2,
-            if mini { 100 } else { 126 },
-            if mini { 14 } else { 17 },
+            (left + if mini { 29 } else { 34 }, (h - 23) / 2, if mini { 100 } else { 126 }, if mini { 14 } else { 17 }),
             NAME,
             255,
             true,
@@ -525,10 +541,7 @@ impl App {
         let w = page.size().0;
         if !mini {
             c.text(
-                190,
-                20,
-                84,
-                14,
+                (190, 20, 84, 14),
                 &format!("v{VERSION}"),
                 191,
                 true,
@@ -563,10 +576,7 @@ impl App {
                 217
             };
             c.text(
-                left,
-                y + 8,
-                44,
-                15,
+                (left, y + 8, 44, 15),
                 &if selected && self.look.motion && self.terminal.pulse().is_some() {
                     self.option_label(true, &format!("×{n}"), id)
                 } else {
@@ -582,7 +592,7 @@ impl App {
             }
         }
     }
-    fn terminal_title(&self, c: &mut Canvas, mini: bool) {
+    fn terminal_title(&self, c: &mut Canvas, mini: bool, stats: &ProfileStats<'_>) {
         let (x, y, w, sz) = if mini {
             (18, 54, 158, 35)
         } else {
@@ -596,15 +606,14 @@ impl App {
         let size = sz.min(w * 16 / (name.chars().count().max(1) as i32 * 9));
         let color = if c.hot == "history" { c.hover() } else { 255 };
         c.text(
-            x,
-            y,
-            w,
-            if mini { 13 } else { 14 },
-            if self.work.is_none() && self.terminal.stopped {
+            (x, y, w, if mini { 13 } else { 14 }),
+            if self.terminal.controls.paused {
+                "на паузе"
+            } else if self.work.is_none() && self.terminal.stopped {
                 "остановлен"
             } else if self.work.is_none() && self.terminal.unknown {
                 "статус неизвестен"
-            } else if self.work.is_some() || mini {
+            } else if self.work.is_some() && self.job!="watch" || mini {
                 "профиль"
             } else {
                 "активный профиль"
@@ -614,23 +623,18 @@ impl App {
             false,
             0,
         );
-        c.text(
+        c.profile_name(
             x,
             y + if mini { 19 } else { 24 } + (sz - size) / 2,
             w,
             size,
             name,
             color,
-            true,
-            true,
-            0,
         );
         c.text(
-            x,
-            y + if mini { 64 } else { 100 },
-            w,
-            if mini { 13 } else { 14 },
-            match grade(&self.data) {
+            (x, y + if mini { 64 } else { 100 }, w, if mini { 13 } else { 14 }),
+            match stats.grade() {
+                _ if self.work.is_none() && (self.terminal.stopped || self.terminal.unknown || self.terminal.controls.paused) => "последний замер",
                 "Cloudflare · высокий джиттер" if mini => "высокий джиттер",
                 "Cloudflare · высокая задержка" if mini => "высокая задержка",
                 label => label,
@@ -642,10 +646,7 @@ impl App {
         );
         if !mini {
             c.text(
-                238,
-                190,
-                102,
-                14,
+                (238, 90, 75, 14),
                 "сменить",
                 if c.hot == "history" { c.hover() } else { 200 },
                 true,
@@ -655,17 +656,14 @@ impl App {
         }
         c.target(x, y, w, if mini { 86 } else { 122 }, "history");
         let (qx, qw) = if mini { (188, 92) } else { (363, 143) };
-        let q = quality(&self.data);
+        let q = stats.quality();
         let qink = if c.hot == "rating" {
             c.hover()
         } else {
             c.accent
         };
         c.text(
-            qx,
-            y,
-            qw,
-            if mini { 13 } else { 14 },
+            (qx, y, qw, if mini { 13 } else { 14 }),
             "качество",
             198,
             false,
@@ -673,21 +671,16 @@ impl App {
             0,
         );
         c.text(
-            qx,
-            y + if mini { 22 } else { 39 },
-            qw,
-            if mini { 25 } else { 40 },
+            (qx, y + if mini { 22 } else { 39 }, qw, if mini { 25 } else { 40 }),
             &val(q),
             qink,
             true,
             false,
             0,
         );
+        let score_end = c.numeric_width(if mini { 25 } else { 40 }, &val(q));
         c.text(
-            qx + if mini { 45 } else { 68 },
-            y + if mini { 32 } else { 58 },
-            46,
-            13,
+            (qx + (score_end + 5).max(if mini { 45 } else { 68 }), y + if mini { 32 } else { 58 }, 46, 13),
             "/ 100",
             207,
             true,
@@ -708,8 +701,13 @@ impl App {
             (34 + 281 * i as i32, 281, 258, 104, 20)
         }
     }
-    fn metrics(&self, c: &mut Canvas, mini: bool) {
-        for (i, values) in self.data[..3].iter().enumerate() {
+    fn metrics(&self, c: &mut Canvas, mini: bool, stats: &ProfileStats<'_>) {
+        for (i, ((name, values), lane)) in SERVICES
+            .into_iter()
+            .zip(&self.data)
+            .zip(&stats.lanes)
+            .enumerate()
+        {
             let (left, w, y, h, pad) = Self::metric_rect(i, mini);
             if i > 0 {
                 c.fill(left, y, 1, h, 65)
@@ -724,27 +722,21 @@ impl App {
             let x = left + pad;
             let span = w - 2 * pad;
             c.text(
-                x,
-                y,
-                span,
-                if mini { 13 } else { 15 },
-                SERVICES[i],
+                (x, y, span, if mini { 13 } else { 15 }),
+                name,
                 251,
                 true,
                 true,
                 0,
             );
-            let median = val(med(values));
+            let median = val(lane.median);
             let sz = if mini { 23 } else { 38 };
             let top = y + if mini { 21 } else { 25 };
-            c.text(x, top, span, sz, &median, 255, true, false, 0);
-            let dx = sz * median.chars().count() as i32 * 56 / 100 + 5;
+            c.text((x, top, span, sz), &median, 255, true, false, 0);
+            let dx = c.numeric_width(sz, &median) + 5;
             if span - dx > 22 {
                 c.text(
-                    x + dx,
-                    top + sz - 14,
-                    span - dx,
-                    13,
+                    (x + dx, top + sz - 14, span - dx, 13),
                     "мс",
                     201,
                     true,
@@ -755,12 +747,9 @@ impl App {
             if mini {
                 continue;
             }
-            let good = values.iter().filter(|v| **v >= 0).count();
+            let good = lane.good;
             c.text(
-                x + span - 85,
-                y,
-                85,
-                13,
+                (x + span - 85, y, 85, 13),
                 &format!("{good}/{}", values.len()),
                 202,
                 true,
@@ -832,20 +821,23 @@ impl App {
             format!("{:02}:{:02}", s / 60, s % 60)
         };
         c.fill(right - 82, y, 82, 24, 0);
-        c.text(right - 82, y, 82, 14, &time, c.accent, true, true, 2);
+        c.text((right - 82, y, 82, 14), &time, c.accent, true, true, 2);
     }
-    fn status_line(&self, c: &mut Canvas, mini: bool) {
-        let running = self.work.is_some();
+    fn status_line(&self, c: &mut Canvas, mini: bool, stats: &ProfileStats<'_>) {
+        let running = self.work.is_some() && self.job!="watch";
         if let Some(p) = &self.terminal.pending {
-            c.text(34, 396, 726, 14, &p.warning(), c.accent, true, false, 0);
+            c.text((34, 396, 726, 14), &p.warning(), c.accent, true, false, 0);
             c.link(758, 387, 120, 38, "[ отмена ]", "disarm");
             return;
         }
-        let text = if running {
+        let text = if self.job=="watch" {
+            "проверяю связь в фоне".to_owned()
+        } else if self.job=="service-ui" {
+            self.status.clone()
+        } else if running {
             format!("{} · {}%", self.status, self.progress.max(0))
-        } else if c.hot.starts_with("bar") {
-            c.hot[3..]
-                .split_once(':')
+        } else if let Some(bar) = c.hot.strip_prefix("bar") {
+            bar.split_once(':')
                 .and_then(|(i, j)| {
                     let i = i.parse::<usize>().ok()?;
                     let v = *self.data.get(i)?.get(j.parse::<usize>().ok()?)?;
@@ -860,27 +852,29 @@ impl App {
                     ))
                 })
                 .unwrap_or_default()
-        } else if let Some(i) = c
+        } else if let Some((i, name, lane)) = c
             .hot
             .strip_prefix("metric-open")
             .and_then(|i| i.parse::<usize>().ok())
-            .filter(|&i| i < 3)
+            .and_then(|i| Some((i, SERVICES.get(i)?, stats.lanes.get(i)?)))
         {
             format!(
                 "{} · {} {}",
-                SERVICES[i],
+                name,
                 if i == 2 {
                     "джиттер"
                 } else {
                     "разброс"
                 },
-                unit(delta(&self.data[i], i == 2))
+                unit(lane.variation(i == 2))
             )
+        } else if let Some(hint) = action_hint(&c.hot) {
+            hint.to_owned()
         } else if c.hot == "tg" {
             format!("{} · {}", self.tg_version, self.tg_status)
         } else if self.progress < 0
             || self.data[0].is_empty()
-            || self.status != format!("{} · {}", self.alt, grade(&self.data))
+            || self.status != format!("{} · {}", self.alt, stats.grade())
                 && !self.fresh_measurement
         {
             self.status.clone()
@@ -907,199 +901,95 @@ impl App {
         if let Some(s) = timer {
             Self::terminal_timer(c, x + w, y, s);
         }
-        if !running
+        if self.work.is_none()
             && self.progress < 0
             && !matches!(
                 self.status.as_str(),
                 "Подбор отменён" | "Подбор отменён · предыдущий профиль восстановлен"
             )
         {
-            let label = if self.status.contains("ошибка восстановления") {
+            let label = if mini && self.status.contains("ошибка восстановления") {
+                "[ ! ] сбой возврата"
+            } else if self.status.contains("ошибка восстановления") {
                 "[ ! ] ошибка восстановления"
             } else {
                 "[ ! ] сообщение"
             };
-            c.text(x, y, w - tw - 110, 14, label, 238, true, false, 0);
+            c.text((x, y, w - tw - 120, 14), label, 238, true, false, 0);
             c.link(
-                x + w - tw - 110,
+                x + w - tw - 120,
                 y - 8,
-                110,
+                120,
                 36,
                 "[ подробнее ]",
                 "error-more",
             );
         } else {
-            c.text(x, y, w - tw, 14, &text, 210, true, false, 0);
+            c.text((x, y, w - tw, 14), &text, 210, true, false, 0);
         }
-        if running {
+        if running && !matches!(self.job.as_str(),"watch"|"service-ui") {
             prog(c, x, y + 26, w, self.progress)
         }
     }
     fn terminal_main(&self, c: &mut Canvas) {
-        let busy = self.work.is_some();
+        let stats = ProfileStats::new(&self.data);
+        let busy = self.work.is_some() && self.job!="watch";
         let available = |id| if busy { "" } else { id };
         self.brand(c, Main);
         c.link(404, 10, 106, 38, "компактно", available("small"));
-        c.link(510, 10, 115, 38, "обновления", available("updates"));
-        c.link(625, 10, 76, 38, "папка", available("folders"));
+        c.link(510, 10, 115, 38, if self.has_component_update() { "обновления *" } else { "обновления" }, available("updates"));
+        c.link(625, 10, 76, 38, "сервис", "service");
         c.link(701, 10, 96, 38, "настройки", "settings");
-        self.terminal_title(c, false);
-        if let Some(tag) = &self.release {
-            c.text(
-                533,
-                103,
-                333,
-                17,
-                &format!("доступна {tag}"),
-                255,
-                true,
-                true,
-                0,
-            );
-            c.primary(533, 148, 114, 37, "обновить", available("self"));
-            c.link(653, 148, 85, 37, "позже", "later");
-            c.link(742, 148, 125, 37, "релизы ↗", "releases");
-        } else {
-            self.graphic(c, Main)
-        }
+        self.terminal_title(c, false, &stats);
+        self.graphic(c, Main);
         c.rule(34, 240, 844);
-        self.metrics(c, false);
+        self.metrics(c, false, &stats);
         c.rule(34, 380, 844);
-        self.status_line(c, false);
+        self.status_line(c, false, &stats);
         if !busy && self.terminal.pending.is_none() {
             c.link(502, 387, 108, 38, "[ замеры ]", "details");
             c.link(610, 387, 120, 38, "[ профили ]", "history");
             c.link(730, 387, 148, 38, "[ диагностика ]", "diag");
         }
-        c.button(
-            34,
-            445,
-            212,
-            48,
-            if busy {
-                "отменить"
-            } else {
-                "проверить сейчас"
-            },
-            if busy { "cancel" } else { "check" },
-            0,
-        );
-        self.threads(c, 267, 450);
-        let armed = self.terminal.pending.as_ref().map(|p| p.action.as_str());
-        let quick = armed == Some("quick");
-        c.primary(
-            420,
-            445,
-            218,
-            48,
-            if matches!(armed, Some("scan" | "quick")) {
-                "[ подтвердить ]"
-            } else {
-                "подобрать профиль"
-            },
-            available(if quick { "quick" } else { "scan" }),
-        );
-        c.button(
-            652,
-            445,
-            226,
-            48,
-            if armed == Some("connected") {
-                "[ подтвердить ]"
-            } else {
-                "с подключением"
-            },
-            available("connected"),
-            0,
-        );
-        c.link(32, 511, 148, 38, "tgwsproxy 1443 ↗", available("tg"));
-        if self.terminal.offline {
-            c.link(
-                399,
-                511,
-                340,
-                38,
-                "[ просмотр · служба недоступна ]",
-                "offline-notice",
-            );
-        }
-        c.fill(187, 521, 1, 18, 70);
-        let mode = if self.watch_paused {
-            "пауза"
-        } else if !self.search.enabled {
-            "выкл"
-        } else if self.search.auto {
-            "авто"
-        } else {
-            "вручную"
-        };
-        c.link(
-            195,
-            511,
-            183,
-            38,
-            &format!("мониторинг {mode}"),
-            "watch-toggle",
-        );
-        c.link(760, 511, 118, 38, "меню трея", available("tray-menu"));
-        c.rule(34, 555, 844);
-        c.link(
-            28,
-            563,
-            145,
-            38,
-            &checked(self.auto, "автозапуск"),
-            available("auto"),
-        );
-        c.link(271, 563, 116, 38, "журнал ↗", "log");
-        c.link(478, 563, 165, 38, "папка zapret ↗", "root");
-        c.link(749, 563, 135, 38, "сбросить пул", available("clear_pool"));
+        self.main_actions(c);
     }
     fn terminal_mini(&self, c: &mut Canvas) {
+        let stats = ProfileStats::new(&self.data);
         self.brand(c, Compact);
         c.link(148, 5, 94, 38, "развернуть", "expand");
         c.link(242, 5, 82, 38, "настройки", "settings");
-        self.terminal_title(c, true);
+        self.terminal_title(c, true, &stats);
         self.graphic(c, Compact);
         c.rule(18, 147, 394);
-        self.metrics(c, true);
+        self.metrics(c, true, &stats);
         c.rule(18, 217, 394);
-        self.status_line(c, true);
-        let busy = self.work.is_some();
-        c.button(
-            18,
-            264,
-            191,
-            40,
-            if busy {
-                "отменить"
-            } else {
-                "проверить"
-            },
-            if busy { "cancel" } else { "check" },
-            0,
-        );
-        let (title, id) = if self.release.is_some() {
+        self.status_line(c, true, &stats);
+        let (label,id)=self.primary_task();
+        c.button((18,264,191,40),if id=="start-check" {"запуск и тест"} else {label},id,0);
+        let (title, id) = if self.terminal.controls.offer.is_some() && !self.watch_paused
+            && !self.terminal.controls.paused && self.search.enabled && !self.search.auto {
+            ("принять замену","offer-apply")
+        } else if self.has_component_update() {
             ("обновления", "updates")
         } else {
-            ("замеры →", "details")
+            ("мониторинг", "monitor")
         };
-        c.primary(221, 264, 191, 40, title, if busy { "" } else { id });
+        c.primary(221,264,191,40,title,if self.action_blocked(id){""}else{id});
     }
     fn art_options(&self, c: &mut Canvas, x: i32, y: i32, hide: bool) {
-        for (index, n) in [1, 0, 2, 3].into_iter().enumerate() {
+        let choices = [(1, "звёзды"), (0, "always"), (2, "trollind"), (3, "скрыть")];
+        for (index, (n, label)) in choices.into_iter().enumerate() {
             if n == 3 && !hide {
                 continue;
             }
-            let label = ["always", "звёзды", "trollind", "скрыть"][n];
             let t = self.option_label(self.look.art == n, label, &format!("art{n}"));
             c.link(x + 92 * index as i32, y, 92, 36, &t, &format!("art{n}"))
         }
     }
     fn background_options(&self, c: &mut Canvas) {
-        for (i, label) in ["блюр", "стекло", "чёрный"].into_iter().enumerate() {
-            let t = self.option_label(self.glass == i, label, &format!("bg{i}"));
-            c.link(138 + 92 * i as i32, 78, 92, 36, &t, &format!("bg{i}"));
+        for (i, (kind, label, action)) in Background::options().into_iter().enumerate() {
+            let t = self.option_label(self.look.background == kind, label, action);
+            c.link(138 + 116 * i as i32, 78, 116, 36, &t, action);
         }
     }
     fn settings_toggles(&self, c: &mut Canvas, only: Option<&str>) -> Option<(i32, i32, i32, i32)> {
@@ -1107,26 +997,18 @@ impl App {
         for (i, (label, id)) in [
             (checked(self.look.motion, "эффекты интерфейса"), "motion"),
             (checked(self.look.compact, "компактное окно"), "compact"),
-            (
-                checked(self.auto_update, "автообновление при запуске"),
-                "auto_update",
-            ),
+            (checked(self.auto, "запуск при входе в windows"), "auto"),
             (
                 checked(self.tg_start, "tgwsproxy при входе в windows"),
                 "tg_start",
             ),
             (
-                checked(self.search.enabled, "мониторинг · 1 мин"),
+                checked(self.search.enabled, "мониторинг · 15 с"),
                 "watch-toggle",
             ),
             (
-                (if self.search.auto {
-                    "замена · автоматически"
-                } else {
-                    "замена · ctrl + alt + L"
-                })
-                .to_string(),
-                "swap-mode",
+                "как менять профиль →".to_string(),
+                "monitor",
             ),
         ]
         .into_iter()
@@ -1151,7 +1033,7 @@ impl App {
             let x = 34 + 428 * (i % 2) as i32;
             let y = 343 + 49 * (i / 2) as i32;
             area = Some((x, y, 416, 38));
-            c.button(x, y, 416, 38, &label, id, 0);
+            c.button((x, y, 416, 38), &label, if self.action_blocked(id) { "" } else { id }, 0);
         }
         area
     }
@@ -1165,15 +1047,15 @@ impl App {
             c.fill(300, 67, 276, 36, 0);
             self.art_options(c, 300, 67, false);
             Some((300, 67, 276, 36))
-        } else if matches!(page, Main | Settings) && id.starts_with("threads") {
-            let (x, y) = if page == Main { (267, 450) } else { (116, 497) };
+        } else if matches!(page, Selection | Settings) && id.starts_with("threads") {
+            let (x, y) = if page == Selection { (267, 442) } else { (116, 497) };
             c.fill(x, y, 132, 38, 0);
             self.threads(c, x, y);
             Some((x, y, 132, 38))
         } else if page == Settings && id.starts_with("bg") {
-            c.fill(138, 78, 276, 36, 0);
+            c.fill(138, 78, 368, 36, 0);
             self.background_options(c);
-            Some((138, 78, 276, 36))
+            Some((138, 78, 368, 36))
         } else if page == Settings && id.starts_with("art") {
             c.fill(138, 127, 368, 36, 0);
             self.art_options(c, 138, 127, true);
@@ -1189,7 +1071,7 @@ impl App {
     }
     fn terminal_settings(&self, c: &mut Canvas) {
         self.brand(c, Settings);
-        c.text(408, 18, 320, 16, "настройки", 238, true, true, 0);
+        c.text((408, 18, 320, 16), "настройки", 238, true, true, 0);
         c.t(34, 86, 94, 14, "фон");
         self.background_options(c);
         c.t(34, 135, 94, 14, "графика");
@@ -1226,7 +1108,7 @@ impl App {
                 "прозрачность",
                 100 - self.look.opacity as usize,
                 95,
-                self.glass != 2,
+                self.transparency_enabled(),
                 "opacity+",
                 "opacity-",
                 "trans",
@@ -1236,7 +1118,7 @@ impl App {
                 "размытие",
                 self.look.blur,
                 100,
-                self.glass == 0 && self.can_blur,
+                self.look.background == Background::Blur && self.can_blur,
                 "blur-",
                 "blur+",
                 "strength",
@@ -1250,36 +1132,28 @@ impl App {
                 c.fill(161 + end, y + 9, 5, 16, c.accent);
                 c.target(159, y, 151, 35, id)
             }
-            c.button(326, y, 34, 34, "−", if on && v > 0 { minus } else { "" }, 0);
+            c.button((326, y, 34, 34), "−", if on && v > 0 { minus } else { "" }, 0);
             let value = if on { format!("{v}%") } else { "–".into() };
-            c.text(360, y + 7, 66, 14, &value, 235, true, false, 1);
+            c.text((360, y + 7, 66, 14), &value, 235, true, false, 1);
             c.button(
-                426,
-                y,
-                34,
-                34,
+                (426, y, 34, 34),
                 "+",
                 if on && v < max { plus } else { "" },
                 0,
             );
         }
         c.button(
-            532,
-            263,
-            139,
-            36,
+            (532, 263, 139, 36),
             &checked(self.look.animate_art, "анимация"),
             "art-motion",
             0,
         );
-        c.button(681, 263, 197, 36, "пример уведомления", "sample", 0);
+        c.button((681, 263, 197, 36), "пример уведомления", if self.action_blocked("sample") { "" } else { "sample" }, 0);
         c.rule(34, 322, 844);
         self.settings_toggles(c, None);
         c.t(34, 506, 75, 14, "поиск");
         self.threads(c, 116, 497);
-        if !self.can_blur && self.glass == 0 {
-            c.t(264, 506, 190, 13, "блюр недоступен");
-        }
+        c.label(260, 506, 198, 13, "профилей одновременно");
         let report_label = if support::failed() {
             "отчёт о работе · ошибка записи →"
         } else if support::enabled() {
@@ -1287,164 +1161,22 @@ impl App {
         } else {
             "отчёт о работе · выкл →"
         };
-        c.button(462, 490, 416, 38, report_label, "support-open", 0);
+        c.button((462, 490, 416, 38), report_label, "support-open", 0);
         c.rule(34, 545, 844);
         c.link(25, 558, 147, 38, "сбросить вид", "defaults");
-        c.primary(752, 558, 126, 37, "готово", "close");
-    }
-    fn terminal_updates(&self, c: &mut Canvas) {
-        self.brand(c, Updates);
-        c.text(408, 18, 266, 16, "обновления", 238, true, true, 0);
-        if self.job == "self" {
-            c.text(
-                34,
-                124,
-                810,
-                27,
-                "обновление happy zapret",
-                255,
-                false,
-                true,
-                0,
-            );
-            c.label(
-                34,
-                187,
-                822,
-                16,
-                "профиль и настройки сохранятся. приложение перезапустится.",
-            );
-            c.t(34, 298, 810, 16, &self.status);
-            prog(c, 34, 354, 844, self.progress);
-            c.text(
-                34,
-                376,
-                844,
-                16,
-                &format!("{}%", self.progress.max(0)),
-                c.accent,
-                true,
-                true,
-                2,
-            );
-            return;
-        }
-        let zap = &self.terminal.zap_status;
-        let tg = &self.terminal.tg_status;
-        let app_check = if self.lookup.is_some() {
-            "проверяю версию…"
+        let note = if self.work.is_some() {
+            "Часть настроек доступна после проверки"
+        } else if self.look.background == Background::Blur && !self.can_blur && self.look.blur != 0 {
+            "Размытие недоступно · включён чёрный фон"
+        } else if self.look.background == Background::Blur && self.look.opacity == 100 {
+            "Увеличьте прозрачность, чтобы увидеть фон"
+        } else if self.look.background == Background::Blur && self.look.opacity < 55 {
+            "На светлом фоне уменьшите прозрачность для читаемости"
         } else {
-            self.terminal.app_status.as_str()
+            "Tab · выбор     Enter · применить     Esc · назад"
         };
-        for (i, (name, status, link, check, busy)) in [
-            (
-                format!("happy zapret  v{VERSION}"),
-                app_check,
-                "releases",
-                "lookup",
-                self.lookup.is_some(),
-            ),
-            (
-                format!("zapret  {}", self.version),
-                zap.as_str(),
-                "zap-releases",
-                "check-zap",
-                self.terminal.zap_check.is_some(),
-            ),
-            (
-                format!(
-                    "tgwsproxy  {}",
-                    self.tg_version.split(" /").next().unwrap_or_default()
-                ),
-                tg.as_str(),
-                "tg",
-                "check-tg",
-                self.terminal.tg_check.is_some(),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 84 + 76 * i as i32;
-            c.text(34, y, 466, 16, &name, 250, true, true, 0);
-            c.text(
-                34,
-                y + 27,
-                526,
-                14,
-                if status.is_empty() {
-                    "нет проверки"
-                } else {
-                    status
-                },
-                200,
-                true,
-                false,
-                0,
-            );
-            if self.terminal.update_errors[i].is_some() {
-                c.link(
-                    432,
-                    y + 17,
-                    126,
-                    37,
-                    "[ подробнее ]",
-                    &format!("failure-{i}"),
-                );
-            }
-            c.link(590, y + 5, 126, 37, "релизы ↗", link);
-            if i == 0 && self.release.is_some() {
-                c.primary(728, y + 5, 150, 37, "обновить", "self")
-            } else if i == 1 && self.terminal.upgrade_zap {
-                c.button(728, y + 5, 150, 37, "установить", "latest", 0)
-            } else {
-                c.button(
-                    728,
-                    y + 5,
-                    150,
-                    37,
-                    "проверить",
-                    if busy { "" } else { check },
-                    0,
-                )
-            }
-            c.fill(34, y + 61, 844, 1, 44);
-        }
-        c.primary(
-            34,
-            318,
-            172,
-            40,
-            "проверить все",
-            if self.lookup.is_some()
-                || self.terminal.zap_check.is_some()
-                || self.terminal.tg_check.is_some()
-            {
-                ""
-            } else {
-                "check-all"
-            },
-        );
-        c.rule(34, 382, 844);
-        c.t(34, 408, 845, 16, "установка из файла  /  sha-256");
-        c.button(34, 458, 415, 39, "вставить sha-256", "paste", 0);
-        c.button(462, 458, 416, 39, "выбрать файл…", "local", 0);
-        c.text(
-            34,
-            513,
-            844,
-            14,
-            if self.hash.is_empty() {
-                "сверьте хеш с описанием релиза перед установкой"
-            } else {
-                &self.hash
-            },
-            206,
-            true,
-            false,
-            0,
-        );
-        c.link(765, 552, 113, 38, "готово", "close");
+        c.text((185, 568, 545, 13), note, 184, true, false, 1);
+        c.primary(752, 558, 126, 37, "готово", "close");
     }
     fn terminal_toast(&self, c: &mut Canvas) {
         // A click intended for a game must not restore the main window.
@@ -1457,10 +1189,10 @@ impl App {
         c.rule(18, 39, 412);
         self.graphic(c, Toast);
         if let Some([title, line, hint]) = &self.notice {
-            c.text(18, 64, 277, 19, title, 255, false, true, 0);
+            c.text((18, 64, 277, 19), title, 255, false, true, 0);
             self.notice_text(c, line);
             c.rule(18, 165, 412);
-            c.text(18, 178, 412, 15, hint, c.accent, false, true, 0);
+            c.text((18, 178, 412, 15), hint, c.accent, false, true, 0);
         } else {
             self.toast_metrics(c);
             if let Some(s) = self.timer.seconds() {
@@ -1469,7 +1201,7 @@ impl App {
                 } else {
                     format!("{:02}:{:02}", s / 60, s % 60)
                 };
-                c.text(185, 9, 92, 15, &t, c.accent, true, true, 1);
+                c.text((185, 9, 92, 15), &t, c.accent, true, true, 1);
             }
         }
     }

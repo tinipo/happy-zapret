@@ -19,11 +19,21 @@ impl Art {
         // Saitamaar, 16 px. Each line stores a code point, advance and packed ink samples.
         let mut glyphs = HashMap::new();
         for row in include_str!("../assets/glyphs.txt").lines() {
-            let mut numbers = row.split_whitespace().map(|s| s.parse::<usize>().unwrap());
-            glyphs.insert(
-                char::from_u32(numbers.next().unwrap() as u32).unwrap(),
-                (numbers.next().unwrap(), numbers.collect::<Vec<_>>()),
-            );
+            let mut numbers = row.split_whitespace();
+            let Some(ch) = numbers
+                .next()
+                .and_then(|v| v.parse().ok())
+                .and_then(char::from_u32)
+            else {
+                continue;
+            };
+            let Some(step) = numbers.next().and_then(|v| v.parse::<u16>().ok()) else {
+                continue;
+            };
+            let dots = numbers
+                .filter_map(|v| v.parse::<u32>().ok())
+                .collect::<Vec<_>>();
+            glyphs.insert(ch, (usize::from(step), dots));
         }
         let mut frames = vec![];
         for frame in include_str!("../assets/pursuer.txt").split('\x0c') {
@@ -31,9 +41,11 @@ impl Art {
             for (j, line) in frame.lines().enumerate() {
                 let mut x = 0usize;
                 for ch in line.chars() {
-                    let (step, dots) = &glyphs[&ch];
+                    let Some((step, dots)) = glyphs.get(&ch) else {
+                        continue;
+                    };
                     for d in dots {
-                        let p = d >> 8;
+                        let p = (d >> 8) as usize;
                         points.push((
                             (x + p % 20).saturating_sub(2),
                             18 * j + p / 20,
@@ -48,7 +60,6 @@ impl Art {
             #[cfg(not(feature = "terminal"))]
             frames.push(resample(&points, w, h));
         }
-        assert_eq!(frames.len(), 8);
         frames
     }
     fn mask_frames(w: usize, h: usize) -> Vec<Vec<u8>> {
@@ -59,7 +70,9 @@ impl Art {
             .enumerate()
         {
             for (x, c) in l.chars().enumerate() {
-                let bits = c as u32 - 0x2800;
+                let Some(bits) = (c as u32).checked_sub(0x2800).filter(|v| *v <= 0xff) else {
+                    continue;
+                };
                 for (i, b) in [0, 1, 2, 6, 3, 4, 5, 7].into_iter().enumerate() {
                     if bits & (1 << b) == 0 {
                         continue;
@@ -98,7 +111,9 @@ fn resample(points: &[(usize, usize, f32)], w: usize, h: usize) -> Vec<u8> {
                     continue;
                 }
                 let wt = (1. - (fx - i as f32).abs()) * (1. - (fy - j as f32).abs());
-                let (sum, peak) = &mut dst[j as usize * w + i as usize];
+                let Some((sum, peak)) = dst.get_mut(j as usize * w + i as usize) else {
+                    continue;
+                };
                 *sum += v * wt;
                 *peak = peak.max(v * wt.sqrt());
             }

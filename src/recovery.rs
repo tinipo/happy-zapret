@@ -151,6 +151,15 @@ impl Profile {
     ) -> Result<()> {
         cancelled()?;
         let initial = active(&self.root)?;
+        self.transaction_from(initial, work)
+    }
+
+    fn transaction_from(
+        &mut self,
+        initial: Option<u32>,
+        work: impl FnOnce(&mut Profile) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.guard.is_none(), "Уже выполняется смена профиля");
         let prior = Snapshot {
             profile: self.clone(),
             running: initial.map(isolate::managed),
@@ -159,8 +168,13 @@ impl Profile {
             expected: initial.map(isolate::identity).transpose()?,
             touched: false,
         });
-        let result = work(self);
-        let guard = self.guard.take().unwrap();
+        // An unwinding failure on the coordinator must take the same rollback
+        // path as a failed probe, including identity checks before any stop.
+        let result = cancel::worker(|| work(self));
+        let guard = self
+            .guard
+            .take()
+            .context("Утрачено состояние смены профиля")?;
         let Err(error) = result else { return Ok(()) };
         let cancel = error.is::<cancel::Cancelled>();
         if cancel {
@@ -229,7 +243,9 @@ pub(super) fn commit_history(dir: &Path, write: impl FnOnce() -> Result<()>) -> 
         };
         before.push((file, bytes));
     }
-    let Err(e) = write() else { return Ok(()) };
+    let Err(e) = cancel::worker(write) else {
+        return Ok(());
+    };
     let mut failures = vec![];
     for (file, bytes) in before {
         let restored = match bytes {
@@ -254,6 +270,54 @@ pub(super) fn commit_history(dir: &Path, write: impl FnOnce() -> Result<()>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coordinator_panic_restores_both_files_and_untouched_profile() -> Result<()> {
+        let dir = env::temp_dir().join(format!("hz-rollback-{}", stamp()));
+        fs::create_dir(&dir)?;
+        let comparison = dir.join("comparison.txt");
+        let pool = dir.join("pool.json");
+        fs::write(&comparison, b"saved\r\n")?;
+        let mut state = Profile {
+            root: dir.clone(),
+            alt: "before".into(),
+            ..Profile::default()
+        };
+        // No process snapshot or process control. The synthetic guard remains
+        // untouched and the history writes are restricted to the test folder.
+        for fail_during_write in [true, false] {
+            let result = state.transaction_from(None, |p| {
+                p.alt = "changed".into();
+                if !fail_during_write {
+                    panic!("simulated coordinator panic");
+                }
+                commit_history(&dir, || {
+                    atomic(comparison.clone(), "changed")?;
+                    atomic(pool.clone(), "new")?;
+                    panic!("simulated commit panic");
+                })
+            });
+            assert!(result.is_err());
+            assert!(state.guard.is_none());
+            assert_eq!(state.alt, "before");
+            assert_eq!(fs::read(&comparison)?, b"saved\r\n");
+            assert!(!pool.exists());
+        }
+        fs::remove_file(comparison)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn nested_transaction_cannot_replace_the_active_guard() -> Result<()> {
+        let mut state = Profile::default();
+        state.transaction_from(None, |p| {
+            assert!(p.transaction_from(None, |_| Ok(())).is_err());
+            assert!(p.guard.is_some());
+            Ok(())
+        })?;
+        assert!(state.guard.is_none());
+        Ok(())
+    }
+
     #[test]
     fn windows_job_cancel_during_start_then_restore() -> Result<()> {
         // Use stdin-bound Windows child processes only. No driver, saved task or connection.

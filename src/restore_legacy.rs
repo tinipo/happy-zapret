@@ -37,7 +37,7 @@ pub(crate) fn dispatch_search(mode: &str, root: &Path) -> Result<()> {
     let task = running_task(&task("scan", &sid()?))?;
     for _ in 0..30 {
         thread::sleep(ms(50));
-        if unsafe { task.State() }? != TASK_STATE_READY {
+        if task.state()? != TASK_STATE_READY {
             continue;
         }
         if read(vault().join("result.txt")) != result

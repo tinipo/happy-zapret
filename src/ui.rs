@@ -2,13 +2,22 @@ use super::*;
 use draw::*;
 use std::thread::JoinHandle;
 use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
+#[path = "keyboard.rs"]
+mod keyboard;
 #[path = "toast_surface.rs"]
 mod toast_surface;
+use keyboard::{Keyboard, Target};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Settings,
     #[cfg(feature = "terminal")]
     Support,
+    #[cfg(feature = "terminal")]
+    Service,
+    #[cfg(feature = "terminal")]
+    Monitor,
+    #[cfg(feature = "terminal")]
+    Selection,
     Compact,
     Main,
     Setup,
@@ -21,10 +30,16 @@ enum Page {
 }
 use Page::*;
 impl Page {
-    fn canvas<'a>(self, h: HWND, page: &mut Page, cache: &'a mut Option<Canvas>) -> &'a mut Canvas {
+    fn canvas<'a>(
+        self,
+        h: HWND,
+        page: &mut Page,
+        cache: &'a mut Option<Canvas>,
+    ) -> Result<&'a mut Canvas> {
         let (w, hgt) = self.size();
         if cache.is_none() {
-            let c = Canvas::for_window(h, w, hgt);
+            let c = Canvas::for_window(h, w, hgt)?;
+            // SAFETY: this is the current UI thread's main window.
             if unsafe { IsWindowVisible(h) } != 0 {
                 c.resize_at_current_position(h)
             } else {
@@ -32,26 +47,28 @@ impl Page {
             }
             *cache = Some(c);
         } else if page.size() != self.size() {
-            let c = Canvas::for_window(h, w, hgt);
+            let c = Canvas::for_window(h, w, hgt)?;
             c.resize_at_current_position(h);
             *cache = Some(c);
         }
-        let c = cache.as_mut().unwrap();
+        let c = cache.as_mut().context("Не удалось подготовить окно")?;
         if *page != self {
             c.hot.clear();
             *page = self;
         }
-        c
+        Ok(c)
     }
     fn returns_back(self) -> bool {
         #[cfg(feature = "terminal")]
-        if self == Support { return true; }
+        if matches!(self, Support | Service | Monitor | Selection) {
+            return true;
+        }
         matches!(self, Settings | Updates | Folders | Table | Details | Diag)
     }
     fn size(self) -> (i32, i32) {
         match self {
             #[cfg(feature = "terminal")]
-            Support => (912, 608),
+            Support | Service | Monitor | Selection => (912, 608),
             Compact => (430, 322),
             Toast => (448, 224),
             Main | Settings | Setup | Updates | Folders | Details | Diag | Table => (912, 608),
@@ -102,14 +119,14 @@ struct App {
     art_time: f64,
     search: search::Settings,
     notice: Option<[String; 3]>,
-    accept_queued: bool,
+    accept_queued: Option<search::OfferTicket>,
+    notice_offer: Option<search::OfferTicket>,
     watch_paused: bool,
     watch_failed: bool,
     operation_started: Instant,
     auto_update: bool,
     auto_pending: bool,
     login: LoginState,
-    glass: usize,
     can_blur: bool,
     visible: bool,
     toast: bool,
@@ -118,6 +135,8 @@ struct App {
     tg: bool,
     tg_start: bool,
     installed: bool,
+    setup_version: Option<String>,
+    setup_proxy: bool,
     choice: String,
     dirs: Vec<P>,
     selected: Option<usize>,
@@ -176,7 +195,7 @@ impl CheckTimer {
             } else {
                 format!("{:02}:{:02}", s / 60, s % 60)
             };
-            c.text(737, 456, 89, 15, &time, 218, true, false, 2);
+            c.text((737, 456, 89, 15), &time, 218, true, false, 2);
         }
     }
 }
@@ -190,6 +209,8 @@ fn saved_time(path: &Path) -> Option<String> {
     };
     let mut utc = SYSTEMTIME::default();
     let mut t = SYSTEMTIME::default();
+    // SAFETY: All inputs and outputs are local structures. A null zone selects
+    // the current time zone, and UTC is only read after successful conversion.
     unsafe {
         if FileTimeToSystemTime(&ft, &mut utc) == 0
             || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut t) == 0
@@ -204,18 +225,23 @@ fn saved_time(path: &Path) -> Option<String> {
 }
 impl App {
     fn profile_title(&self, c: &mut Canvas, x: i32, y: i32, width: i32, size: i32) {
-        let lines = self.alt.split_once(" ALT").filter(|_| self.alt.len() > 12);
+        let fit = |title: &str, limit: i32| {
+            // Divide before narrowing the untrusted length from a saved report.
+            let available = (width.max(0) as usize * 16) / title.len().max(1) / 9;
+            available.clamp(1, limit.max(1) as usize) as i32
+        };
+        let lines = self
+            .alt
+            .split_once(" ALT")
+            .filter(|(base, _)| !base.is_empty() && self.alt.len() > 12);
         if let Some((base, n)) = lines {
-            let font = (size / 2).min(width * 16 / (base.len() as i32 * 9));
+            let font = fit(base, size / 2);
             c.t(x, y, width, font, base);
             c.t(x, y + size / 2, width, font, &format!("ALT{n}"));
         } else {
-            let font = size.min(width * 16 / (self.alt.len().max(1) as i32 * 9));
+            let font = fit(&self.alt, size);
             c.text(
-                x,
-                y + (size - font) / 2,
-                width,
-                font,
+                (x, y + (size - font) / 2, width, font),
                 &self.alt,
                 255,
                 true,
@@ -234,40 +260,28 @@ impl App {
             .first()
             .map(|x| x.display().to_string())
             .unwrap_or_default();
-        let glass = read(look_path(&home(), GLASS_FILE, "preview-glass.txt"))
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|x| *x < 3)
-            .unwrap_or_else(|| unsafe {
-                use windows_sys::Win32::System::Registry::*;
-                let mut n = 1u32;
-                let mut len = 4;
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    w(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
-                    w("EnableTransparency").as_ptr(),
-                    RRF_RT_REG_DWORD,
-                    null_mut(),
-                    (&mut n as *mut u32).cast(),
-                    &mut len,
-                );
-                usize::from(n == 0)
-            });
+        let fallback = Background::system();
         let look = if setup {
-            Look::default()
+            Look {
+                background: fallback,
+                ..Look::default()
+            }
         } else {
-            Look::load(glass)
+            Look::load(&home(), fallback)
         };
         let art = match look.art {
             0 => Some(Art::load()),
             2 => Some(Art::mask()),
             _ => None,
         };
+        // Snapshot display metadata only. The installer still verifies binaries
+        // immediately before use, even if they changed while this page was open.
+        let proxy_path = tgpath();
         let mut a = Self {
             search: search::Settings::load(),
             notice: None,
-            accept_queued: false,
+            accept_queued: None,
+            notice_offer: None,
             watch_paused: false,
             watch_failed: false,
             operation_started: Instant::now(),
@@ -290,15 +304,16 @@ impl App {
             },
             profile,
             art,
-            glass,
             can_blur: true,
             visible: true,
             toast: false,
             until: None,
-            auto: startup().exists() || setup && !exe().exists(),
+            auto: startup().is_ok_and(|p| p.exists()) || setup && !exe().exists(),
             tg: true,
             tg_start: read(home().join("tg-start.txt")).trim() != "0",
             installed: false,
+            setup_version: (setup && exe().is_file()).then(|| filever(&exe())),
+            setup_proxy: proxy_path.is_file(),
             choice,
             dirs,
             history_stamp: String::new(),
@@ -324,7 +339,7 @@ impl App {
             alt,
             when: String::new(),
             tg_status: read(home().join("telegram-status.txt")),
-            tg_version: format!("v{}", filever(&tgpath())),
+            tg_version: format!("v{}", filever(&proxy_path)),
             hash: String::new(),
             job: String::new(),
             work: None,
@@ -352,8 +367,10 @@ impl App {
         self.progress = l.next().unwrap_or("0").parse().unwrap_or(0);
         self.status = l.next().unwrap_or("").into();
         self.fresh_measurement = false;
-        if let Some(row) = l.next().filter(|s| s.contains('|')) {
-            let alt = row.split('|').next().unwrap();
+        if let Some(row) = l.next() {
+            let Some((alt, _)) = row.split_once('|') else {
+                return;
+            };
             let data = parse(row);
             let when = l.next().unwrap_or_default();
             self.fresh_measurement = !data[0].is_empty();
@@ -383,7 +400,8 @@ impl App {
         // A bare profile name in a legacy comparison means launch failed, not
         // that this profile was absent from the scan. Never use the active
         // profile's unrelated measurements as results for that run.
-        self.not_started = saved.lines()
+        self.not_started = saved
+            .lines()
             .filter(|line| !line.contains('|') && list.iter().any(|a| short(a) == *line))
             .map(str::to_owned)
             .collect();
@@ -401,9 +419,11 @@ impl App {
             .collect();
         let measured = self.rows.iter().filter(|(_, s)| !s[0].is_empty()).count();
         if measured > 0 || !self.not_started.is_empty() {
-            self.history_stamp = format!("Последнее сравнение   /   {when}   ·   замеров {measured}");
+            self.history_stamp =
+                format!("Последнее сравнение   /   {when}   ·   замеров {measured}");
             if !self.not_started.is_empty() {
-                self.history_stamp.push_str(&format!("   ·   не запущено {}", self.not_started.len()));
+                self.history_stamp
+                    .push_str(&format!("   ·   не запущено {}", self.not_started.len()));
             }
         } else if let Some((_, data)) = self
             .rows
@@ -415,17 +435,21 @@ impl App {
         } else {
             self.history_stamp = "Нет сохранённых замеров".into();
         }
-        self.rows.sort_by_key(|(_, s)| {
+        self.rows.sort_by_cached_key(|(_, s)| {
+            let stats = ProfileStats::new(s);
             (
                 s[0].is_empty(),
-                score(s) < 0,
+                !stats.qualified(s[0].len()),
+                stats.unhealthy(),
                 s[0].len() < 10,
-                score(s) as u32,
+                stats.score,
             )
         });
     }
     fn bars(&self, c: &mut Canvas, i: usize, register: bool) {
-        let s = &self.data[i];
+        let Some(s) = self.data.get(i) else {
+            return;
+        };
         let x = 24 + 292 * i as i32;
         let max_delay = self.data[..3]
             .iter()
@@ -516,10 +540,11 @@ impl App {
             .hot
             .strip_prefix("bar")
             .and_then(|s| s.split_once(':'))
-            .map(|(i, x)| {
+            .and_then(|(i, x)| Some((SERVICES.get(i.parse::<usize>().ok()?)?, x)))
+            .map(|(service, x)| {
                 format!(
                     "{}  /  {}",
-                    SERVICES[i.parse::<usize>().unwrap()],
+                    service,
                     if x == "-1" {
                         "Ошибка".to_owned()
                     } else {
@@ -543,7 +568,7 @@ impl App {
             },
         );
         self.timer.draw(c);
-        c.text(834, 456, 53, 15, &pct, 255, true, false, 2);
+        c.text((834, 456, 53, 15), &pct, 255, true, false, 2);
         prog(c, 24, 490, 864, n);
     }
     fn expected_samples(&self) -> Option<usize> {
@@ -558,16 +583,14 @@ impl App {
             .filter(|n| [2, 3, 5, 10].contains(n))
     }
     fn main_metrics(&self, c: &mut Canvas) {
-        let g = grade(&self.data);
+        let stats = ProfileStats::new(&self.data);
+        let g = stats.grade();
         self.profile_title(c, 23, 95, 290, 65);
         c.label(28, 167, 290, 18, g);
-        self.meter(c, 376, 162, 133);
+        Self::meter(c, 376, 162, 133, stats.quality());
         if !self.when.is_empty() {
             c.text(
-                29,
-                207,
-                390,
-                13,
+                (29, 207, 390, 13),
                 &format!("Медиана HTTPS   /   {}", self.when),
                 195,
                 true,
@@ -575,19 +598,21 @@ impl App {
                 0,
             )
         }
-        for (i, s) in self.data[..3].iter().enumerate() {
+        for (i, ((name, s), lane)) in SERVICES
+            .into_iter()
+            .zip(&self.data)
+            .zip(&stats.lanes)
+            .enumerate()
+        {
             let x = 24 + 292 * i as i32;
             c.fill(x, 248, 280, 136, 12);
             c.fill(x, 248, 280, 1, 100);
-            c.text(x + 11, 257, 127, 15, SERVICES[i], 255, true, true, 0);
+            c.text((x + 11, 257, 127, 15), name, 255, true, true, 0);
             c.text(
-                x + 197,
-                258,
-                70,
-                13,
+                (x + 197, 258, 70, 13),
                 &format!(
                     "{} / {}",
-                    s.iter().filter(|x| **x >= 0).count(),
+                    lane.good,
                     self.expected_samples().unwrap_or(s.len().max(1))
                 ),
                 218,
@@ -595,12 +620,9 @@ impl App {
                 false,
                 2,
             );
-            c.t(x + 10, 294, 134, 26, &unit(med(s)));
+            c.t(x + 10, 294, 134, 26, &unit(lane.median));
             c.text(
-                x + 11,
-                352,
-                200,
-                13,
+                (x + 11, 352, 200, 13),
                 &format!(
                     "{}   {}",
                     if i == 2 {
@@ -608,7 +630,7 @@ impl App {
                     } else {
                         "Разброс"
                     },
-                    unit(delta(s, i == 2))
+                    unit(lane.variation(i == 2))
                 ),
                 219,
                 true,
@@ -619,14 +641,15 @@ impl App {
         }
     }
     fn compact_metrics(&self, c: &mut Canvas) {
+        let stats = ProfileStats::new(&self.data);
         self.profile_title(c, 18, 63, 149, 40);
-        self.meter(c, 172, 68, 112);
-        c.label(20, 113, 280, 16, grade(&self.data));
-        for (i, n) in SERVICES.iter().enumerate() {
+        Self::meter(c, 172, 68, 112, stats.quality());
+        c.label(20, 113, 280, 16, stats.grade());
+        for (i, (n, lane)) in SERVICES.into_iter().zip(&stats.lanes).enumerate() {
             let x = 18 + i as i32 * 134;
             c.fill(x, 151, 126, 60, 17);
             c.t(x + 8, 156, 115, 13, n);
-            c.t(x + 8, 178, 115, 18, &unit(med(&self.data[i])));
+            c.t(x + 8, 178, 115, 18, &unit(lane.median));
         }
     }
     fn compact_status(&self, c: &mut Canvas) {
@@ -638,8 +661,9 @@ impl App {
         prog(c, 24, 505, 864, self.progress);
     }
     fn toast_metrics(&self, c: &mut Canvas) {
+        let stats = ProfileStats::new(&self.data);
         let busy = self.work.is_some();
-        let g = grade(&self.data);
+        let g = stats.grade();
         let progress = self.progress;
         let show = self.fresh_measurement && progress > 0;
         let name = self
@@ -688,7 +712,7 @@ impl App {
         };
         let done = progress == 100 && show;
         let pct = if done {
-            format!("{} / 100", quality(&self.data))
+            format!("{} / 100", stats.quality())
         } else if progress < 0 {
             "[ × ]".into()
         } else if progress == 0 {
@@ -696,39 +720,47 @@ impl App {
         } else {
             format!("{progress}%")
         };
-        c.text(222, 9, 165, 15, &pct, 245, true, true, 2);
-        c.text(18, 46, 279, 20, name, 255, true, true, 0);
-        for (i, v) in self.data[..3].iter().enumerate() {
+        c.text((222, 9, 165, 15), &pct, 245, true, true, 2);
+        c.text((18, 46, 279, 20), name, 255, true, true, 0);
+        for (i, ((name, v), lane)) in SERVICES
+            .into_iter()
+            .zip(&self.data)
+            .zip(&stats.lanes)
+            .enumerate()
+        {
             let y = 76 + i as i32 * 21;
-            c.t(18, y, 94, 14, SERVICES[i]);
+            c.t(18, y, 94, 14, name);
 
-            let n = if show { unit(med(v)) } else { "—".into() };
-            c.text(108, y, 64, 14, &n, 255, true, true, 2);
-            let delta = if show && v.len() >= 2 {
-                format!("{} {}", if i == 2 { "J" } else { "Δ" }, delta(v, i == 2))
+            let n = if show {
+                unit(lane.median)
             } else {
                 "—".into()
             };
-            c.text(180, y, 58, 14, &delta, 220, true, false, 2);
-            let ratio = if show {
+            c.text((108, y, 64, 14), &n, 255, true, true, 2);
+            let delta = if show && v.len() >= 2 {
                 format!(
-                    "{}/{}",
-                    v.iter().filter(|x| **x >= 0).count(),
-                    if done { v.len() } else { expected }
+                    "{} {}",
+                    if i == 2 { "J" } else { "Δ" },
+                    lane.variation(i == 2)
                 )
             } else {
                 "—".into()
             };
-            c.text(242, y, 52, 14, &ratio, 225, true, false, 2);
+            c.text((180, y, 58, 14), &delta, 220, true, false, 2);
+            let ratio = if show {
+                format!("{}/{}", lane.good, if done { v.len() } else { expected })
+            } else {
+                "—".into()
+            };
+            c.text((242, y, 52, 14), &ratio, 225, true, false, 2);
         }
         c.text(
-            18,
-            153,
-            410,
-            13,
+            (18, 153, 410, 13),
             &format!(
                 "TGWS  ·  {}",
-                if progress == 0 || self.tg_status.is_empty() || ((busy || self.login.proxy.is_some()) && !self.proxy_fresh)
+                if progress == 0
+                    || self.tg_status.is_empty()
+                    || ((busy || self.login.proxy.is_some()) && !self.proxy_fresh)
                 {
                     "Ожидание"
                 } else {
@@ -741,10 +773,12 @@ impl App {
             0,
         );
         c.text(
-            18,
-            176,
-            412,
-            if desc.chars().count() > 47 { 14 } else { 16 },
+            (
+                18,
+                176,
+                412,
+                if desc.chars().count() > 47 { 14 } else { 16 },
+            ),
             &desc,
             255,
             false,
@@ -768,8 +802,11 @@ impl App {
     ) {
         let areas: &[_] = match page {
             Main if samples => &[
-                (24, 452, 864, 43), (22, 94, 300, 103), (374, 159, 138, 38),
-                (26, 204, 397, 25), (24, 248, 864, 136),
+                (24, 452, 864, 43),
+                (22, 94, 300, 103),
+                (374, 159, 138, 38),
+                (26, 204, 397, 25),
+                (24, 248, 864, 136),
             ],
             Main => &[(24, 452, 864, 43)],
             Compact if samples => &[(17, 218, 398, 36), (16, 61, 285, 77), (18, 151, 394, 60)],
@@ -783,7 +820,8 @@ impl App {
         }
         if samples && matches!(page, Main | Compact) {
             // Profile ratings and bar hover values are registered by the shared renderer.
-            c.hits.retain(|(_, id)| id != "rating" && !id.starts_with("bar"));
+            c.hits
+                .retain(|(_, id)| id != "rating" && !id.starts_with("bar"));
             if page == Main {
                 self.main_metrics(c);
             } else {
@@ -804,7 +842,9 @@ impl App {
     fn render(&self, c: &mut Canvas, page: Page) {
         c.start();
         #[cfg(feature = "terminal")]
-        if self.terminal.enabled && self.terminal_page(c, page) {return}
+        if self.terminal.enabled && self.terminal_page(c, page) {
+            return;
+        }
         let busy = self.work.is_some();
         let n = self.progress;
         if page != Toast {
@@ -819,30 +859,43 @@ impl App {
         match page {
             #[cfg(feature = "terminal")]
             Support => self.report_page(c),
+            #[cfg(feature = "terminal")]
+            Service | Monitor | Selection => self.controls_page(c, page),
             Compact => self.compact_view(c),
             Settings => self.appearance(c),
             Main => {
                 self.logo(c, page);
-                c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
-                c.text(229, 17, 85, 14, &format!("v{VERSION}"), 187, true, false, 0);
-                c.button(482, 6, 164, 40, "Выбрать папку…", "folders", 2);
-                c.button(658, 6, 133, 40, "Настройки", "settings", 2);
+                c.text((69, 15, 155, 17), NAME, 255, true, true, 0);
+                c.text(
+                    (229, 17, 85, 14),
+                    &format!("v{VERSION}"),
+                    187,
+                    true,
+                    false,
+                    0,
+                );
+                c.button((482, 6, 164, 40), "Выбрать папку…", "folders", 2);
+                c.button((658, 6, 133, 40), "Настройки", "settings", 2);
 
                 c.fill(24, 55, 864, 1, 80);
-                c.text(28, 75, 260, 14, "ПРОФИЛЬ   /   HTTPS", 188, true, false, 0);
+                c.text(
+                    (28, 75, 260, 14),
+                    "ПРОФИЛЬ   /   HTTPS",
+                    188,
+                    true,
+                    false,
+                    0,
+                );
                 c.t(440, 72, 92, 14, &clock()[6..]);
-                c.button(376, 112, 133, 36, "Замеры  →", "details", 0);
+                c.button((376, 112, 133, 36), "Замеры  →", "details", 0);
                 self.main_metrics(c);
                 if let Some(tag) = &self.release {
                     c.fill(622, 86, 243, 133, 18);
                     c.fill(622, 86, 243, 1, 145);
-                    c.text(637, 99, 190, 13, "ОБНОВЛЕНИЕ", 198, true, false, 0);
-                    c.button(825, 88, 38, 34, "↗", "releases", 2);
+                    c.text((637, 99, 190, 13), "ОБНОВЛЕНИЕ", 198, true, false, 0);
+                    c.button((825, 88, 38, 34), "↗", "releases", 2);
                     c.text(
-                        637,
-                        126,
-                        214,
-                        17,
+                        (637, 126, 214, 17),
                         &format!("happy zapret {tag}"),
                         255,
                         true,
@@ -850,10 +903,7 @@ impl App {
                         0,
                     );
                     c.button(
-                        637,
-                        164,
-                        133,
-                        38,
+                        (637, 164, 133, 38),
                         if busy {
                             "Проверка…"
                         } else {
@@ -862,7 +912,7 @@ impl App {
                         if busy { "" } else { "self" },
                         1,
                     );
-                    c.button(773, 164, 79, 38, "Позже", "later", 2);
+                    c.button((773, 164, 79, 38), "Позже", "later", 2);
                 } else {
                     self.main_art(c);
                 }
@@ -873,14 +923,11 @@ impl App {
                     }
                 }
                 c.fill(24, 396, 864, 48, 13);
-                c.text(42, 400, 180, 15, "TGWSPROXY", 255, true, true, 0);
-                c.text(42, 421, 310, 12, &self.tg_version, 232, true, false, 0);
+                c.text((42, 400, 180, 15), "TGWSPROXY", 255, true, true, 0);
+                c.text((42, 421, 310, 12), &self.tg_version, 232, true, false, 0);
                 c.label(300, 411, 462, 14, &self.tg_status);
                 c.button(
-                    773,
-                    402,
-                    106,
-                    38,
+                    (773, 402, 106, 38),
                     if self.tg_version.contains("доступна") {
                         "Обновить ↗"
                     } else {
@@ -891,19 +938,16 @@ impl App {
                 );
                 self.main_status(c);
                 c.button(
-                    24,
-                    512,
-                    280,
-                    42,
+                    (24, 512, 280, 42),
                     "Проверить сейчас",
                     if busy { "" } else { "check" },
                     1,
                 );
                 if busy {
-                    c.button(316, 512, 280, 42, "Отменить", "cancel", 0)
+                    c.button((316, 512, 280, 42), "Отменить", "cancel", 0)
                 } else {
-                    c.button(316, 512, 176, 42, "Подобрать профиль", "scan", 0);
-                    c.button(504, 512, 40, 42, "", "connected", 0);
+                    c.button((316, 512, 176, 42), "Подобрать профиль", "scan", 0);
+                    c.button((504, 512, 40, 42), "", "connected", 0);
                     // Wi-Fi arcs in logical pixels, independent of the installed font.
                     for radius in [10_i32, 16] {
                         for dx in -(radius * 3 / 4)..=radius * 3 / 4 {
@@ -912,7 +956,7 @@ impl App {
                         }
                     }
                     c.fill(522, 538, 4, 4, 245);
-                    c.button(556, 512, 40, 42, "", "history", 0);
+                    c.button((556, 512, 40, 42), "", "history", 0);
                     for i in -12i32..=12 {
                         let h = (8. * (1. - (i as f64 / 12.).powi(2))).round() as i32;
                         for y in [533 - h, 533 + h] {
@@ -924,10 +968,7 @@ impl App {
                     }
                 }
                 c.button(
-                    608,
-                    512,
-                    280,
-                    42,
+                    (608, 512, 280, 42),
                     "Обновления",
                     if busy { "" } else { "updates" },
                     0,
@@ -946,7 +987,7 @@ impl App {
                 .into_iter()
                 .enumerate()
                 {
-                    c.button(24 + 219 * i as i32, 561, 207, 39, label, id, 2);
+                    c.button((24 + 219 * i as i32, 561, 207, 39), label, id, 2);
                 }
             }
             Toast => {
@@ -960,10 +1001,10 @@ impl App {
                 self.art_at(c, 300, 42, 132);
                 if let Some([title, line, hint]) = &self.notice {
                     c.t(48, 9, 325, 15, "happy zapret  /  мониторинг");
-                    c.text(18, 62, 275, 18, title, 255, false, true, 0);
+                    c.text((18, 62, 275, 18), title, 255, false, true, 0);
                     self.notice_text(c, line);
                     c.fill(18, 165, 412, 1, 77);
-                    c.text(18, 177, 412, 15, hint, 255, false, true, 0);
+                    c.text((18, 177, 412, 15), hint, 255, false, true, 0);
                     return;
                 }
                 c.t(48, 9, 175, 15, NAME);
@@ -971,12 +1012,9 @@ impl App {
             }
             Setup => {
                 self.logo(c, page);
-                c.text(69, 15, 155, 17, NAME, 255, true, true, 0);
+                c.text((69, 15, 155, 17), NAME, 255, true, true, 0);
                 c.text(
-                    229,
-                    17,
-                    192,
-                    14,
+                    (229, 17, 192, 14),
                     &format!("setup  /  v{VERSION}"),
                     187,
                     true,
@@ -984,10 +1022,10 @@ impl App {
                     0,
                 );
                 c.fill(24, 55, 864, 1, 80);
-                let upgrade = exe().exists();
+                let upgrade = self.setup_version.is_some();
                 let verb = if !upgrade {
                     "Установить"
-                } else if newer(VERSION, &filever(&exe())) {
+                } else if newer(VERSION, self.setup_version.as_deref().unwrap_or_default()) {
                     "Обновить"
                 } else {
                     "Восстановить"
@@ -997,7 +1035,7 @@ impl App {
                 } else {
                     format!("{verb} happy zapret")
                 };
-                c.text(24, 96, 636, 30, &head, 255, false, true, 0);
+                c.text((24, 96, 636, 30), &head, 255, false, true, 0);
                 let lines = if self.installed {
                     ["Ярлыки добавлены на рабочий стол", "и в меню «Пуск»."]
                 } else if upgrade {
@@ -1033,12 +1071,9 @@ impl App {
                         &self.choice
                     },
                 );
-                c.button(728, 266, 143, 39, "Изменить…", "folders", 0);
+                c.button((728, 266, 143, 39), "Изменить…", "folders", 0);
                 c.button(
-                    24,
-                    340,
-                    426,
-                    41,
+                    (24, 340, 426, 41),
                     if self.auto {
                         "[×]  Запускать при входе"
                     } else {
@@ -1047,12 +1082,9 @@ impl App {
                     "auto",
                     0,
                 );
-                let exists = tgpath().exists();
+                let exists = self.setup_proxy;
                 c.button(
-                    462,
-                    340,
-                    426,
-                    41,
+                    (462, 340, 426, 41),
                     if exists {
                         "[+]  TGWSProxy уже есть"
                     } else if self.tg {
@@ -1073,10 +1105,7 @@ impl App {
                 self.setup_status(c);
                 c.t(24, 553, 230, 13, "WINDOWS x64");
                 c.button(
-                    578,
-                    542,
-                    310,
-                    44,
+                    (578, 542, 310, 44),
                     &format!(
                         "{}   →",
                         if self.installed {
@@ -1098,22 +1127,19 @@ impl App {
                 c.label(24, 134, 864, 14, &self.status);
                 if busy {
                     prog(c, 24, 172, 864, n);
-                    c.button(24, 195, 426, 48, "Обновляю…", "", 1)
+                    c.button((24, 195, 426, 48), "Обновляю…", "", 1)
                 } else if let Some(tag) = &self.release {
-                    c.button(24, 195, 426, 48, &format!("Обновить до {tag}"), "self", 1)
+                    c.button((24, 195, 426, 48), &format!("Обновить до {tag}"), "self", 1)
                 } else if self.lookup.is_some() {
-                    c.button(24, 195, 426, 48, "Проверяю…", "", 1)
+                    c.button((24, 195, 426, 48), "Проверяю…", "", 1)
                 } else {
-                    c.button(24, 195, 426, 48, "Проверить версию", "lookup", 1)
+                    c.button((24, 195, 426, 48), "Проверить версию", "lookup", 1)
                 }
-                c.button(462, 195, 426, 48, "Релизы на GitHub ↗", "releases", 0);
+                c.button((462, 195, 426, 48), "Релизы на GitHub ↗", "releases", 0);
                 c.fill(24, 271, 864, 1, 80);
                 c.t(24, 300, 722, 13, "SHA-256  /  для установки из файла");
                 c.button(
-                    24,
-                    346,
-                    645,
-                    48,
+                    (24, 346, 645, 48),
                     if self.hash.is_empty() {
                         "Вставить SHA-256 из буфера"
                     } else {
@@ -1122,7 +1148,7 @@ impl App {
                     "paste",
                     0,
                 );
-                c.button(681, 346, 207, 48, "Выбрать файл…", "local", 0);
+                c.button((681, 346, 207, 48), "Выбрать файл…", "local", 0);
                 c.label(
                     24,
                     413,
@@ -1142,7 +1168,7 @@ impl App {
                         self.version, self.tg_version
                     ),
                 );
-                c.button(462, 502, 426, 48, "Проверить компоненты", "latest", 0)
+                c.button((462, 502, 426, 48), "Проверить компоненты", "latest", 0)
             }
             Folders => {
                 c.t(26, 17, 460, 17, "ZAPRET   /   ВЫБОР ПАПКИ");
@@ -1156,19 +1182,16 @@ impl App {
                 );
                 for (i, p) in self.dirs.iter().enumerate().skip(self.offset).take(8) {
                     c.button(
-                        24,
-                        120 + 48 * (i - self.offset) as i32,
-                        864,
-                        42,
+                        (24, 120 + 48 * (i - self.offset) as i32, 864, 42),
                         &p.display().to_string(),
                         &format!("dir{i}"),
                         0,
                     )
                 }
                 c.fill(24, 517, 864, 1, 80);
-                c.button(24, 542, 426, 42, "Обзор…", "browse", 1);
+                c.button((24, 542, 426, 42), "Обзор…", "browse", 1);
                 if self.setup {
-                    c.button(462, 542, 426, 42, "Скачать с GitHub", "download", 0)
+                    c.button((462, 542, 426, 42), "Скачать с GitHub", "download", 0)
                 }
             }
             Details => self.details(c),
@@ -1176,19 +1199,20 @@ impl App {
             Table => {
                 self.views(c, Table);
                 c.button(
-                    450,
-                    10,
-                    130,
-                    36,
-                    if cfg!(feature="terminal"){
-                        if self.tails {"[ p95 ] ⇄"}else{"[ медианы ] ⇄"}
-                    }else if self.tails {
+                    (450, 10, 130, 36),
+                    if cfg!(feature = "terminal") {
+                        if self.tails {
+                            "[ p95 ] ⇄"
+                        } else {
+                            "[ медианы ] ⇄"
+                        }
+                    } else if self.tails {
                         "P95  ⇄"
                     } else {
                         "Медианы  ⇄"
                     },
                     "tails",
-                    if cfg!(feature="terminal"){2}else{0},
+                    if cfg!(feature = "terminal") { 2 } else { 0 },
                 );
                 let mut hint = format!(
                     "{}    ·    {}–{} из {}",
@@ -1200,7 +1224,11 @@ impl App {
                 let xs = [34, 205, 356, 434, 512, 600, 667, 735, 818];
                 for (x, t) in xs.into_iter().zip([
                     "Профиль",
-                    if cfg!(feature="terminal"){"скрытый пул"}else{"hidden pool"},
+                    if cfg!(feature = "terminal") {
+                        "скрытый пул"
+                    } else {
+                        "hidden pool"
+                    },
                     "YouTube",
                     "Discord",
                     "Cloudflare",
@@ -1209,7 +1237,7 @@ impl App {
                     "Из 100",
                     "Выбор",
                 ]) {
-                    c.text(x, 95, 96, 13, t, 207, true, false, 0)
+                    c.text((x, 95, 96, 13), t, 207, true, false, 0)
                 }
                 for (i, (a, s)) in self
                     .rows
@@ -1236,8 +1264,14 @@ impl App {
                         33,
                         if hot {
                             52
-                        } else if cfg!(feature="terminal") {
-                            if active {30}else if i%2==0{10}else{0}
+                        } else if cfg!(feature = "terminal") {
+                            if active {
+                                30
+                            } else if i % 2 == 0 {
+                                10
+                            } else {
+                                0
+                            }
                         } else if i == 0 {
                             35
                         } else if i % 2 == 0 {
@@ -1248,10 +1282,7 @@ impl App {
                     );
                     let badge = self.pool.badge(a);
                     c.text(
-                        xs[1],
-                        y + 7,
-                        146,
-                        13,
+                        (xs[1], y + 7, 146, 13),
                         badge.as_deref().unwrap_or("—"),
                         if badge.is_some() { 248 } else { 110 },
                         true,
@@ -1274,10 +1305,7 @@ impl App {
                     );
                     if s[0].is_empty() {
                         c.text(
-                            xs[2],
-                            y + 6,
-                            200,
-                            15,
+                            (xs[2], y + 6, 200, 15),
                             if self.not_started.contains(a) {
                                 "не запущен"
                             } else if self.pool.contains(a) {
@@ -1295,39 +1323,71 @@ impl App {
                             0,
                         );
                     } else {
-                        for j in 0..3 {
+                        let stats = ProfileStats::new(s);
+                        for ((&x, lane), samples) in
+                            xs.iter().skip(2).zip(&stats.lanes).zip(s.iter())
+                        {
                             c.t(
-                                xs[2 + j],
+                                x,
                                 y + 6,
                                 76,
                                 14,
                                 &format!(
                                     "{}{}",
-                                    val(if self.tails { p95(&s[j]) } else { med(&s[j]) }),
-                                    if s[j].contains(&-1) { " !" } else { "" }
+                                    val(if self.tails { lane.p95 } else { lane.median }),
+                                    if samples.contains(&-1) { " !" } else { "" }
                                 ),
                             )
                         }
-                        c.t(xs[5], y + 6, 64, 14, &val(delta(&s[2], true)));
+                        c.t(xs[5], y + 6, 64, 14, &val(stats.lanes[2].jitter));
                         c.t(xs[6], y + 6, 65, 14, &stability(s));
-                        c.t(xs[7], y + 6, 48, 14, &val(quality(s)));
+                        let eligible = stats.qualified(s[0].len());
+                        if hot && !eligible {
+                            hint = format!("{a}   ·   нет подтверждения   ·   откройте замеры");
+                        }
+                        c.t(
+                            xs[7],
+                            y + 6,
+                            48,
+                            14,
+                            &format!(
+                                "{}{}",
+                                val(stats.quality()),
+                                if eligible { "" } else { " !" }
+                            ),
+                        );
                     }
                     let pick = format!("pick{i}");
                     #[cfg(feature = "terminal")]
                     if self.terminal.enabled {
                         let here = active && !self.terminal.stopped && !self.terminal.unknown;
                         if here {
-                            c.text(784, y + 6, 100, 14, "[ активен ]", c.accent, true, true, 1)
+                            c.text(
+                                (784, y + 6, 100, 14),
+                                "[ активен ]",
+                                c.accent,
+                                true,
+                                true,
+                                1,
+                            )
                         } else if !s[0].is_empty() || self.pool.contains(a) || active {
-                            c.link(784, y + 1, 100, 31, "выбрать", &pick);
+                            c.link(
+                                784,
+                                y + 1,
+                                100,
+                                31,
+                                "выбрать",
+                                if self.action_blocked(&pick) {
+                                    ""
+                                } else {
+                                    &pick
+                                },
+                            );
                         }
                         continue;
                     }
                     c.button(
-                        790,
-                        y + 2,
-                        92,
-                        29,
+                        (790, y + 2, 92, 29),
                         if active {
                             "Активен"
                         } else if s[0].is_empty() && !self.pool.contains(a) {
@@ -1345,7 +1405,7 @@ impl App {
                 }
                 #[cfg(feature = "terminal")]
                 if self.terminal.enabled {
-                    c.text(34, 66, 748, 14, &hint, 192, true, false, 0);
+                    c.text((34, 66, 748, 14), &hint, 192, true, false, 0);
                     if self.offset > 0 {
                         c.link(782, 60, 46, 30, "[↑]", "prevrows");
                     }
@@ -1354,10 +1414,7 @@ impl App {
                     }
                     c.rule(34, 535, 844);
                     c.text(
-                        34,
-                        561,
-                        605,
-                        14,
+                        (34, 561, 605, 14),
                         "★ финалист   ! есть ошибки   ·   строка открывает замеры",
                         203,
                         true,
@@ -1370,10 +1427,10 @@ impl App {
                 c.label(25, 65, 748, 14, &hint);
                 if self.rows.len() > PROFILE_ROWS {
                     if self.offset > 0 {
-                        c.button(788, 62, 46, 26, "↑", "prevrows", 0);
+                        c.button((788, 62, 46, 26), "↑", "prevrows", 0);
                     }
                     if self.offset + PROFILE_ROWS < self.rows.len() {
-                        c.button(842, 62, 46, 26, "↓", "nextrows", 0);
+                        c.button((842, 62, 46, 26), "↓", "nextrows", 0);
                     }
                 }
                 c.label(24,527,864,13,"★ Финалист   ·   ! Есть ошибки   ·   Колесо мыши — прокрутка   ·   Нажмите на строку для подробностей.");
@@ -1384,7 +1441,7 @@ impl App {
                     14,
                     &format!("При закрытии останется {}", short(&self.profile.alt)),
                 );
-                c.button(681, 550, 207, 38, "Оставить текущий", "close", 0)
+                c.button((681, 550, 207, 38), "Оставить текущий", "close", 0)
             }
         }
     }
@@ -1399,9 +1456,12 @@ include!("appearance.rs");
 include!("menu.rs");
 include!("watch_ui.rs");
 fn tray() -> HWND {
+    // SAFETY: The class name is NUL-terminated and lives through the call.
     unsafe { FindWindowW(w("HappyZapret.Idle").as_ptr(), null()) }
 }
 fn stop_tray() {
+    // SAFETY: WM_CLOSE carries no borrowed data. Windows validates the HWND
+    // if the tray has already exited between lookup and posting.
     unsafe {
         let h = tray();
         if !h.is_null() {
@@ -1411,6 +1471,7 @@ fn stop_tray() {
 }
 const SIGNAL: u32 = WM_APP + 10;
 const REFIT_DISPLAY: u32 = WM_APP + 11;
+const CLEAR_FOCUS: u32 = WM_APP + 12;
 unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
     if m == WM_MOUSEACTIVATE && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 {
         return MA_NOACTIVATE as isize;
@@ -1419,6 +1480,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
         // Refresh the backing bitmap on the GUI thread after the monitor change.
         PostMessageW(h, REFIT_DISPLAY, 0, 0);
         return 0;
+    }
+    if m == WM_KILLFOCUS {
+        PostMessageW(h, CLEAR_FOCUS, 0, 0);
+    }
+    // A minimized window polls infrequently. Resume promptly on restore.
+    if m == WM_SIZE
+        && a == SIZE_RESTORED as usize
+        && IsWindowVisible(h) != 0
+        && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW != 0
+    {
+        SetTimer(h, 1, 16, None);
     }
     if m == WM_CLOSE {
         PostMessageW(h, SIGNAL, 5, 0);
@@ -1432,9 +1504,16 @@ unsafe fn show_toast(h: HWND) -> bool {
     SetWindowPos(
         h,
         HWND_TOPMOST,
-        0, 0, 0, 0,
+        0,
+        0,
+        0,
+        0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
     ) != 0
+}
+#[cfg(test)]
+pub(crate) unsafe fn composition_test_window() -> HWND {
+    create("HappyZapret.HiddenComposition", false)
 }
 unsafe fn create(cls: &str, pop: bool) -> HWND {
     let name = w(cls);
@@ -1444,7 +1523,7 @@ unsafe fn create(cls: &str, pop: bool) -> HWND {
     wc.lpszClassName = name.as_ptr();
     wc.hIcon = LoadIconW(wc.hInstance, 1usize as _);
     RegisterClassW(&wc);
-    CreateWindowExW(
+    let hwnd = CreateWindowExW(
         WS_EX_LAYERED
             | if pop {
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
@@ -1462,7 +1541,11 @@ unsafe fn create(cls: &str, pop: bool) -> HWND {
         null_mut(),
         wc.hInstance,
         null(),
-    )
+    );
+    if !hwnd.is_null() {
+        own_window_corners(hwnd);
+    }
+    hwnd
 }
 // Use capture instead of a modal caption drag, so WM_TIMER stays in our event loop.
 #[derive(Default)]
@@ -1500,55 +1583,90 @@ impl Drag {
         true
     }
 }
+// Own both HWNDs before any fallible setup or rendering. A fullscreen
+// transition can replace the popup, so its owner follows the current HWND.
+struct UiWindow(HWND);
+impl Drop for UiWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: created and dropped on the same thread, after all
+            // composition targets bound to this window have been released.
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
 pub fn run(mode: &str) -> Result<()> {
     let entered = Instant::now();
+    // Capture the offer before wait-for-window, renderer and tray setup.
+    // A later publication must not inherit an earlier key press.
+    let offer_signal = if mode == "/accept" && !cfg!(test) {
+        search::pending_ticket().map_or(0, |t| t.signal())
+    } else {
+        0
+    };
     support::init();
+    // SAFETY: the message loop and its windows are confined to this thread.
+    // Local guards outlive their messages and release resources on early exits.
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize as _);
-        windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
+        let composition = UiComposition::new();
         // The renderer must never determine whether a downloaded EXE runs setup.
         // Only the interactive test harness is a read-only window.
         let offline = cfg!(test);
-        let setup = !offline && (!same(&env::current_exe()?, &exe())
-            || Profile::load().is_err()
-            || read(vault().join("ready")).trim() != sid()?);
-        ensure!(!setup || !tray_background(mode), "фоновый запуск требует исправной установки");
+        let setup = !offline
+            && (!same(&env::current_exe()?, &exe())
+                || Profile::load().is_err()
+                || read(vault().join("ready")).trim() != sid()?);
+        ensure!(
+            !setup || !tray_background(mode),
+            "фоновый запуск требует исправной установки"
+        );
         let mode = if offline { "" } else { mode };
-        let cls = if setup {
+        let cls = if offline {
+            "HappyZapret.IsolatedPreview"
+        } else if setup {
             "HappyZapret.Setup2"
         } else {
             "HappyZapret.Main2"
         };
         let mux = Handle(CreateMutexW(null(), 0, w(format!(r"Local\{cls}")).as_ptr()));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            ensure!(!offline, "Закройте главное окно happy zapret перед тестом интерфейса.");
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        ensure!(!mux.0.is_null(), "Не удалось проверить запуск приложения");
+        if exists {
+            ensure!(
+                !offline,
+                "Закройте главное окно happy zapret перед тестом интерфейса."
+            );
             for _ in 0..40 {
                 let h = FindWindowW(w(cls).as_ptr(), null());
-                if !h.is_null() {
-                    if mode != "/startup" {
-                        PostMessageW(
-                            h,
-                            SIGNAL,
-                            match mode {
-                                "/monitor" => 8,
-                                "/accept" => 9,
-                                "/menu" => 6,
-                                "/resume" => 7,
-                                "/traycheck" => 2,
-                                "/trayscan" => 3,
-                                "/trayexit" => 4,
-                                _ => 1,
-                            },
-                            0,
-                        );
-                    }
-                    break;
+                if !h.is_null()
+                    && PostMessageW(
+                        h,
+                        SIGNAL,
+                        match mode {
+                            "/startup" => 10,
+                            "/welcome" => 11,
+                            "/monitor" => 8,
+                            "/accept" => 9,
+                            "/menu" => 6,
+                            "/resume" => 7,
+                            "/traycheck" => 2,
+                            "/trayscan" => 3,
+                            "/trayexit" => 4,
+                            _ => 1,
+                        },
+                        offer_signal,
+                    ) != 0
+                {
+                    return Ok(());
                 }
                 thread::sleep(ms(50))
             }
-            return Ok(());
+            bail!("Запущенное окно не приняло команду. Повторите через несколько секунд.");
         }
-        ensure!(!mux.0.is_null());
         if mode == "/trayexit" {
             stop_tray();
             return Ok(());
@@ -1556,9 +1674,11 @@ pub fn run(mode: &str) -> Result<()> {
         if setup && mode == "/startup" {
             return Ok(());
         }
-        let h = create(cls, false);
-        let mut pop = create(toast_surface::CLASS, true);
-        ensure!(!h.is_null() && !pop.is_null(), "Не удалось создать окно");
+        let main_window = UiWindow(create(cls, false));
+        let h = main_window.0;
+        ensure!(!h.is_null(), "Не удалось создать главное окно");
+        let mut popup = UiWindow(create(toast_surface::CLASS, true));
+        ensure!(!popup.0.is_null(), "Не удалось создать окно уведомления");
         let mut tray_pending = None;
         if !offline && !setup && tray().is_null() {
             hidden(vault().join("happy-tray.exe")).spawn()?;
@@ -1596,6 +1716,8 @@ pub fn run(mode: &str) -> Result<()> {
         let mut painted_elapsed = None;
         let mut painted_report = None;
         let mut painted_samples = None;
+        #[cfg(feature = "terminal")]
+        let mut painted_offer = None;
         let mut growing = false;
         #[cfg(feature = "terminal")]
         let mut painted_effects = None;
@@ -1611,7 +1733,7 @@ pub fn run(mode: &str) -> Result<()> {
         let mut shown = false;
         let animation_start = Instant::now();
         let mut was_open = false;
-        let mut start = (!setup && mode == "/startup").then(Instant::now);
+        let mut start = (!setup && matches!(mode, "/startup" | "/welcome")).then(Instant::now);
         if start.is_some() {
             app.toast = true;
             app.login.started = Some(entered);
@@ -1620,8 +1742,10 @@ pub fn run(mode: &str) -> Result<()> {
             app.progress = 0;
         }
         if !setup && start.is_none() {
-            if matches!(mode, "/monitor" | "/accept") {
-                app.background(mode == "/accept");
+            if mode == "/accept" {
+                app.accept_hotkey(offer_signal);
+            } else if mode == "/monitor" {
+                app.background(None);
             } else if mode == "/menu" || mode == "/resume" {
                 PostMessageW(h, SIGNAL, if mode == "/menu" { 6 } else { 7 }, 0);
             } else if mode == "/updated" {
@@ -1641,11 +1765,33 @@ pub fn run(mode: &str) -> Result<()> {
         let mut slider = None;
         let mut drag = Drag::default();
         let mut toast_press = None;
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            let is_pop = msg.hwnd == pop;
+        let mut main_press: Option<Target> = None;
+        let mut keyboard = Keyboard::default();
+        let mut pointer = None;
+        loop {
+            let status = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if status < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Ошибка очереди сообщений Windows");
+            }
+            if status == 0 {
+                break;
+            }
+            let is_pop = msg.hwnd == popup.0;
 
             let mut id = String::new();
             match msg.message {
+                CLEAR_FOCUS if msg.hwnd == h => {
+                    if main_press.take().is_some() && GetCapture() == h {
+                        ReleaseCapture();
+                    }
+                    if !keyboard.clear() && main_canvas.as_ref().is_none_or(|c| c.hot.is_empty()) {
+                        continue;
+                    }
+                    if let Some(canvas) = main_canvas.as_mut() {
+                        canvas.hot.clear();
+                    }
+                }
                 REFIT_DISPLAY if msg.hwnd == h || is_pop => {
                     if is_pop {
                         toast_canvas = None;
@@ -1657,7 +1803,7 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                 }
                 WM_TIMER if msg.hwnd == h && msg.wParam == 1 => {
-                    if start.take().is_some() {
+                    if app.work.is_none() && start.take().is_some() {
                         if pause_state() == 0 {
                             app.launch_with_proxy("startup", app.tg_start)
                         } else {
@@ -1673,7 +1819,10 @@ pub fn run(mode: &str) -> Result<()> {
                             if app.search.enabled {
                                 app.configure_tray()?;
                             }
-                            log(home().join("watch.log"), "Трей не готов · проверьте мониторинг");
+                            log(
+                                home().join("watch.log"),
+                                "Трей не готов · проверьте мониторинг",
+                            );
                         }
                     }
                     #[cfg(feature = "terminal")]
@@ -1683,6 +1832,11 @@ pub fn run(mode: &str) -> Result<()> {
                         app.terminal.zap_check.is_some(),
                         app.terminal.tg_check.is_some(),
                     );
+                    // A release lookup may finish after the window disappears.
+                    // Keep the offer for later without installing over a game.
+                    if !app.visible || IsIconic(h) != 0 {
+                        app.auto_pending = false;
+                    }
                     app.poll();
                     #[cfg(feature = "terminal")]
                     {
@@ -1690,6 +1844,7 @@ pub fn run(mode: &str) -> Result<()> {
                             app.revision = app.revision.wrapping_add(1);
                         }
                         app.terminal.poll();
+                        app.poll_service();
                         if waiting
                             != (
                                 app.lookup.is_some(),
@@ -1701,14 +1856,16 @@ pub fn run(mode: &str) -> Result<()> {
                             app.revision = app.revision.wrapping_add(1);
                         }
                     }
-                    if app.accept_queued && app.work.is_none() {
-                        app.accept_queued = false;
-                        app.background(true);
+                    if app.work.is_none() {
+                        if let Some(ticket) = app.accept_queued.take() {
+                            app.background(Some(ticket));
+                        }
                     }
                     if resume_requested && app.work.is_none() {
                         resume_requested = false;
                         app.launch("resume");
                     }
+                    let minimized = app.visible && IsIconic(h) != 0;
                     // Re-align with the animation timeline instead of accumulating timer drift.
                     let delay = if app.toast
                         && app.look.motion
@@ -1722,7 +1879,7 @@ pub fn run(mode: &str) -> Result<()> {
                         && app.look.art == 1
                         && (app.toast
                             || (app.visible
-                                && IsIconic(h) == 0
+                                && !minimized
                                 && matches!(app.page, Main | Compact | Settings | Setup)))
                     {
                         let t = animation_start.elapsed().as_millis();
@@ -1737,12 +1894,13 @@ pub fn run(mode: &str) -> Result<()> {
                         && !growing
                         && app.work.is_none()
                         && start.is_none()
-                        && !app.accept_queued
+                        && app.accept_queued.is_none()
                         && !waiting.0
                         && !waiting.1
                         && !waiting.2
                         && !waiting.3
                         && app.terminal.pending.is_none()
+                        && app.terminal.controls.loading.is_none()
                         && app.terminal.pulse().is_none()
                         && !(app.page == Main && app.reveal_step() < BAR_STEPS)
                         && (!matches!(app.page, Main | Compact | Settings | Setup)
@@ -1759,12 +1917,42 @@ pub fn run(mode: &str) -> Result<()> {
                         delay
                     };
                     #[cfg(feature = "terminal")]
-                    let delay = if app.terminal.enabled && app.visible && IsIconic(h) == 0
-                        && app.page == Main && growing && app.reveal_step() < BAR_STEPS
-                    { delay.min(BAR_DURATION_MS / BAR_STEPS as u128) } else { delay };
+                    let delay = if app.terminal.enabled
+                        && app.visible
+                        && !minimized
+                        && app.page == Main
+                        && growing
+                        && app.reveal_step() < BAR_STEPS
+                    {
+                        delay.min(BAR_DURATION_MS / BAR_STEPS as u128)
+                    } else {
+                        delay
+                    };
+                    let delay = if start.is_none()
+                        && tray_pending.is_none()
+                        && !resume_requested
+                        && app.idle_minimized(minimized)
+                    {
+                        1000
+                    } else {
+                        delay
+                    };
                     SetTimer(h, 1, delay.max(10) as u32, None);
-                    if !app.visible && !app.toast && app.work.is_none() && start.is_none()
-                        && app.lookup.is_none() && app.login.proxy.is_none() && tray_pending.is_none()
+                    #[cfg(feature = "terminal")]
+                    let checking_version = app.terminal.controls.signalled_zap
+                        || app.terminal.controls.signalled_tg
+                        || app.terminal.zap_check.is_some()
+                        || app.terminal.tg_check.is_some();
+                    #[cfg(not(feature = "terminal"))]
+                    let checking_version = false;
+                    if !checking_version
+                        && !app.visible
+                        && !app.toast
+                        && app.work.is_none()
+                        && start.is_none()
+                        && app.lookup.is_none()
+                        && app.login.proxy.is_none()
+                        && tray_pending.is_none()
                     {
                         idle += 1;
                         if idle >= 20 {
@@ -1777,11 +1965,14 @@ pub fn run(mode: &str) -> Result<()> {
                 #[cfg(feature = "terminal")]
                 0x02a3 if msg.hwnd == h => {
                     // WM_MOUSELEAVE
+                    if keyboard.active() {
+                        continue;
+                    }
                     if let Some(canvas) = main_canvas.as_mut() {
                         canvas.hot.clear();
                     }
                 }
-                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP if msg.hwnd == h || is_pop => {
                     #[cfg(feature = "terminal")]
                     if !is_pop && msg.message == WM_MOUSEMOVE {
                         let mut t = TRACKMOUSEEVENT::default();
@@ -1801,10 +1992,16 @@ pub fn run(mode: &str) -> Result<()> {
                         continue;
                     };
                     let x = msg.lParam as i16 as i32;
-                    let hit = canvas.hit(x, (msg.lParam >> 16) as i16 as i32);
+                    let y = (msg.lParam >> 16) as i16 as i32;
+                    let hit = canvas.hit(x, y);
+                    let position = (msg.pt.x, msg.pt.y);
+                    let moved = !is_pop && pointer.replace(position) != Some(position);
+                    if !is_pop && msg.message == WM_MOUSEMOVE && !moved && keyboard.active() {
+                        continue;
+                    }
+                    let lost_focus = !is_pop && keyboard.clear();
                     if !is_pop
                         && msg.message == WM_LBUTTONDOWN
-                        && app.work.is_none()
                         && matches!(hit.as_str(), "trans" | "strength")
                     {
                         SetCapture(h);
@@ -1812,12 +2009,21 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                     if let Some(strength) = slider {
                         let captured = GetCapture() == h;
+                        let before = (app.look.blur, app.look.opacity);
                         if captured && app.page == Settings {
                             if strength {
                                 app.look.blur = canvas.slider(x, 100) as usize
                             } else {
                                 app.look.opacity = 100 - canvas.slider(x, 95)
                             }
+                        }
+                        if captured
+                            && msg.message == WM_MOUSEMOVE
+                            && msg.wParam & 1 != 0
+                            && !lost_focus
+                            && before == (app.look.blur, app.look.opacity)
+                        {
+                            continue;
                         }
                         if !captured || msg.message == WM_LBUTTONUP || msg.wParam & 1 == 0 {
                             slider = None;
@@ -1830,55 +2036,144 @@ pub fn run(mode: &str) -> Result<()> {
                         }
                         canvas.hot.clear();
                     } else {
-                        let hand = !hit.is_empty();
+                        let hand = !hit.is_empty() && !app.action_blocked(&hit);
                         SetCursor(LoadCursorW(
                             null_mut(),
                             if hand { IDC_HAND } else { IDC_ARROW },
                         ));
-                        if msg.message == WM_LBUTTONDOWN && !hand && !is_pop {
+                        if msg.message == WM_LBUTTONDOWN && hit.is_empty() && !is_pop {
                             drag.begin(h, msg.pt);
                             canvas.hot.clear();
-                            continue;
+                            if !lost_focus {
+                                continue;
+                            }
                         }
-                        if is_pop && msg.message == WM_LBUTTONDOWN {
-                            toast_press = Some(hit.clone());
+                        if msg.message == WM_LBUTTONDOWN {
+                            if is_pop {
+                                toast_press = Some(hit.clone());
+                            } else if hand {
+                                SetCapture(h);
+                                main_press = Target::at(canvas, page, x, y);
+                            }
                         }
-                        if msg.message == WM_LBUTTONUP && (!is_pop
-                            || toast_press.take().as_ref() == Some(&hit)) {
-                            id = hit.clone()
-                        } else if canvas.hot == hit {
+                        if msg.message == WM_LBUTTONUP {
+                            let activate = if is_pop {
+                                toast_press.take().as_ref() == Some(&hit)
+                            } else if let Some(press) = main_press.take() {
+                                let captured = GetCapture() == h;
+                                if captured {
+                                    ReleaseCapture();
+                                }
+                                press.release(canvas, page, x, y, captured)
+                            } else {
+                                false
+                            };
+                            if activate {
+                                id = hit.clone();
+                            }
+                        }
+                        if id.is_empty() && canvas.hot == hit && !lost_focus {
                             continue;
                         }
                         canvas.hot = hit;
                     }
                 }
-                WM_MOUSEWHEEL => {
+                WM_MOUSEWHEEL if msg.hwnd == h => {
                     let max = match page {
                         Table => app.rows.len().saturating_sub(PROFILE_ROWS),
                         Folders => app.dirs.len().saturating_sub(8),
-                        _ => 0,
+                        _ => continue,
                     };
+                    keyboard.clear();
+                    if let Some(canvas) = main_canvas.as_mut() {
+                        canvas.hot.clear();
+                    }
                     app.offset = if (msg.wParam >> 16) as i16 > 0 {
                         app.offset.saturating_sub(1)
                     } else {
                         (app.offset + 1).min(max)
                     }
                 }
-                WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize => id = "close".into(),
+                WM_KEYDOWN if msg.hwnd == h && msg.wParam == VK_ESCAPE as usize => {
+                    if msg.lParam & (1 << 30) != 0 {
+                        continue;
+                    }
+                    if main_press.take().is_some() && GetCapture() == h {
+                        ReleaseCapture();
+                        continue;
+                    }
+                    id = "close".into()
+                }
                 WM_KEYDOWN
-                    if page == Updates
+                    if msg.hwnd == h
+                        && page == Updates
                         && msg.wParam == 86
                         && GetKeyState(VK_CONTROL as i32) < 0 =>
                 {
                     id = "paste".into()
                 }
+                WM_KEYDOWN
+                    if msg.hwnd == h
+                        && app.visible
+                        && IsIconic(h) == 0
+                        && GetCapture() != h
+                        && GetKeyState(VK_CONTROL as i32) >= 0
+                        && GetKeyState(VK_MENU as i32) >= 0
+                        && matches!(
+                            msg.wParam as u16,
+                            VK_TAB | VK_RETURN | VK_SPACE | VK_LEFT | VK_RIGHT
+                        ) =>
+                {
+                    let Some(canvas) = main_canvas.as_mut() else {
+                        continue;
+                    };
+                    let key = msg.wParam as u16;
+                    if key == VK_TAB {
+                        pointer = Some((msg.pt.x, msg.pt.y));
+                        keyboard.advance(&app, canvas, GetKeyState(VK_SHIFT as i32) < 0);
+                    } else if let Some(action) =
+                        keyboard.action(&app, canvas, key, msg.lParam & (1 << 30) != 0)
+                    {
+                        id = action;
+                    } else {
+                        continue;
+                    }
+                }
                 SIGNAL => {
                     if offline && !matches!(msg.wParam, 1 | 5 | 6) {
                         continue;
                     }
-                    if matches!(msg.wParam, 8 | 9) {
+                    if matches!(msg.wParam, 10 | 11) {
+                        if !app.setup && app.login.started.is_none() && pause_state() == 0 {
+                            app.login.started = Some(Instant::now());
+                            if app.work.is_none() {
+                                app.launch_with_proxy("startup", app.tg_start);
+                            } else if !matches!(
+                                app.job.as_str(),
+                                "startup"
+                                    | "check"
+                                    | "connected"
+                                    | "scan"
+                                    | "quick"
+                                    | "accept"
+                                    | "pause5"
+                                    | "pause15"
+                                    | "pause30"
+                                    | "pause99"
+                            ) {
+                                start = Some(Instant::now());
+                            }
+                        }
+                        if msg.wParam == 11 {
+                            id = "open".into();
+                        }
+                    } else if matches!(msg.wParam, 8 | 9) {
                         if start.is_none() {
-                            app.background(msg.wParam == 9);
+                            if msg.wParam == 9 {
+                                app.accept_hotkey(msg.lParam);
+                            } else {
+                                app.background(None);
+                            }
                         }
                     } else if msg.wParam == 6 {
                         id = app.menu(h)?;
@@ -1912,6 +2207,8 @@ pub fn run(mode: &str) -> Result<()> {
                 if matches!(
                     id.as_str(),
                     "check"
+                        | "start-check"
+                        | "offer-apply"
                         | "scan"
                         | "connected"
                         | "quick"
@@ -1922,10 +2219,6 @@ pub fn run(mode: &str) -> Result<()> {
                     || profile_id(&id)
                 {
                     start = None
-                }
-                #[cfg(feature = "terminal")]
-                if id == "tray-menu" {
-                    id = app.menu(h)?;
                 }
                 #[cfg(feature = "terminal")]
                 if app.terminal.enabled {
@@ -1952,20 +2245,28 @@ pub fn run(mode: &str) -> Result<()> {
             }
             let drawable = app.visible && IsIconic(h) == 0;
             let main_open = !app.setup && drawable;
-            if app.auto_update
-                && !offline
+            if !offline
                 && main_open
                 && start.is_none()
                 && app.job != "startup"
                 && !was_open
-                && matches!(app.page, Main | Compact)
-                && app.lookup.is_none()
+                && matches!(app.page, Main | Compact | Updates)
             {
-                // Only an explicit foreground launch may start an automatic update.
-                app.auto_pending = true;
-                app.lookup = Some(thread::spawn(latest_app_tag));
+                #[cfg(feature = "terminal")]
+                if terminal && app.login.started.is_none() && app.work.is_none() {
+                    if let Err(e) = app.check_components(app.update_choices()) {
+                        log(
+                            home().join("watch.log"),
+                            &format!("Проверка обновлений · {e:#}"),
+                        );
+                    }
+                }
+                if !terminal && app.auto_update && app.lookup.is_none() {
+                    app.auto_pending = true;
+                    app.lookup = Some(thread::spawn(latest_app_tag));
+                }
+                was_open = true;
             }
-            was_open = main_open;
             if app.toast || (drawable && matches!(app.page, Main | Compact | Setup | Settings)) {
                 app.art_time = animation_start.elapsed().as_secs_f64();
                 app.frame = if app.look.animate_art {
@@ -1977,17 +2278,41 @@ pub fn run(mode: &str) -> Result<()> {
                 };
             }
 
-            let blur = if app.glass == 0 { app.look.blur } else { 0 };
+            let blur = app.blur_strength();
+            if app.look.background == Background::Black && toast_surface.release_on_black(popup.0) {
+                last_toast = None;
+                toast_press = None;
+            }
             if app.visible {
                 if drawable {
-                    let surface = main_surface.target(h, blur, 255);
+                    if app.look.background == Background::Black
+                        && (main_surface.has_backdrop() || !main_surface.available())
+                    {
+                        main_surface.release_on_black(h);
+                    }
+                    let surface = main_surface.target(&composition, h, blur, 255);
                     app.can_blur = main_surface.available();
                     minimized_since = None;
                     let stamp = clock();
                     let elapsed = app.timer.seconds();
                     let samples = (app.reveal, app.expected_samples());
+                    // The button may stay in exactly the same place while
+                    // its candidate changes between mouse-down and release.
+                    #[cfg(feature = "terminal")]
+                    if painted_offer != app.terminal.controls.offer {
+                        if main_press.as_ref().is_some_and(Target::is_offer) {
+                            main_press = None;
+                            if GetCapture() == h {
+                                ReleaseCapture();
+                            }
+                        }
+                        keyboard.clear_offer();
+                        painted_offer.clone_from(&app.terminal.controls.offer);
+                        painted = None;
+                    }
                     let key = (
                         app.page,
+                        app.look.background,
                         app.revision,
                         app.work.is_some(),
                         app.release.is_some(),
@@ -2001,21 +2326,23 @@ pub fn run(mode: &str) -> Result<()> {
                         && painted_second.is_some()
                         && main_canvas.is_some()
                         && page == app.page;
-                    let c = app.page.canvas(h, &mut page, &mut main_canvas);
+                    let c = app.page.canvas(h, &mut page, &mut main_canvas)?;
                     #[cfg(feature = "terminal")]
                     let effects = (app.reveal_step(), app.art_index(), app.terminal.pulse());
                     #[cfg(feature = "terminal")]
-                    let terminal_patch = app.terminal.enabled && partial
-                        && painted_report == Some(app.report_id)
-                        && painted_samples == Some(samples)
-                        && painted_elapsed.is_some() == elapsed.is_some()
-                        && painted_effects.is_some();
+                    let terminal_patch = painted_effects.filter(|_| {
+                        app.terminal.enabled
+                            && partial
+                            && painted_report == Some(app.report_id)
+                            && painted_samples == Some(samples)
+                            && painted_elapsed.is_some() == elapsed.is_some()
+                    });
                     #[cfg(not(feature = "terminal"))]
-                    let terminal_patch = false;
-                    if terminal_patch {
+                    let terminal_patch = None::<()>;
+                    if let Some(_previous_effects) = terminal_patch {
                         #[cfg(feature = "terminal")]
                         {
-                            let (bars, frame, pulse) = painted_effects.unwrap();
+                            let (bars, frame, pulse) = _previous_effects;
                             if app.has_clock(page) && painted_second.as_ref() != Some(&stamp) {
                                 App::draw_clock(c, &stamp);
                                 c.show_art(surface, app.alpha(), (277, 16, 104, 28));
@@ -2023,22 +2350,34 @@ pub fn run(mode: &str) -> Result<()> {
                             if app.terminal.message.is_none() {
                                 if pulse != effects.2 {
                                     if let Some(area) = app.patch_option(c, page) {
+                                        // Adjacent options share a repainted strip.
+                                        keyboard.draw(&app, c, Some(area));
                                         c.show_art(surface, app.alpha(), area);
                                     }
                                 }
-                                if matches!(page, Main | Compact) && !app.terminal.zoom
-                                    && painted_elapsed != elapsed && app.terminal.pending.is_none()
-                                {
-                                    let (right, y) = if page == Compact { (412, 225) }
-                                        else if app.work.is_some() { (878, 396) } else { (486, 396) };
-                                    App::terminal_timer(c, right, y, elapsed.unwrap());
+                                if let Some(seconds) = elapsed.filter(|_| {
+                                    matches!(page, Main | Compact)
+                                        && !app.terminal.zoom
+                                        && painted_elapsed != elapsed
+                                        && app.terminal.pending.is_none()
+                                }) {
+                                    let (right, y) = if page == Compact {
+                                        (412, 225)
+                                    } else if app.work.is_some() && app.job != "watch" {
+                                        (878, 396)
+                                    } else {
+                                        (486, 396)
+                                    };
+                                    App::terminal_timer(c, right, y, seconds);
                                     c.show_art(surface, app.alpha(), (right - 82, y, 82, 24));
                                 }
                                 if page == Main && !app.terminal.zoom && bars != effects.0 {
                                     app.terminal_bars(c, false, effects.0);
                                     c.show_art(surface, app.alpha(), (54, 330, 803, 28));
                                 }
-                                if matches!(page, Main | Compact | Settings | Setup) && frame != effects.1 {
+                                if matches!(page, Main | Compact | Settings | Setup)
+                                    && frame != effects.1
+                                {
                                     if let Some(area) = app.terminal_animation(c, page) {
                                         c.show_art(surface, app.alpha(), area);
                                         if app.terminal.zoom && page != Compact {
@@ -2057,7 +2396,8 @@ pub fn run(mode: &str) -> Result<()> {
                                 c.show_art(surface, app.alpha(), area);
                             });
                         }
-                        if app.look.animate_art && (page != Main || app.release.is_none())
+                        if app.look.animate_art
+                            && (page != Main || app.release.is_none())
                             && matches!(app.look.art, 0 | 1)
                         {
                             let area = app.refresh_art(c, page);
@@ -2091,6 +2431,7 @@ pub fn run(mode: &str) -> Result<()> {
                         }
                     } else {
                         app.render(c, page);
+                        keyboard.draw(&app, c, None);
                         c.show(surface, app.alpha(), 255);
                     }
                     growing = app.reveal.elapsed() < ms(500);
@@ -2117,15 +2458,21 @@ pub fn run(mode: &str) -> Result<()> {
                 }
             } else if IsWindowVisible(h) != 0 {
                 painted_second = None;
+                main_canvas = None;
+                main_press = None;
+                keyboard.clear();
                 ShowWindow(h, SW_HIDE);
             }
             if app.toast {
-                let mini = toast_canvas.get_or_insert_with(|| {
+                if toast_canvas.is_none() {
                     let (w, h) = Toast.size();
-                    let c = Canvas::for_window(pop, w, h);
-                    c.place(pop, true);
-                    c
-                });
+                    let c = Canvas::for_window(popup.0, w, h)?;
+                    c.place(popup.0, true);
+                    toast_canvas = Some(c);
+                }
+                let mini = toast_canvas
+                    .as_mut()
+                    .context("Не удалось подготовить уведомление")?;
 
                 if !shown {
                     app.appeared = Instant::now();
@@ -2140,8 +2487,10 @@ pub fn run(mode: &str) -> Result<()> {
                 } else {
                     255
                 };
-                let previous = pop;
-                let surface = toast_surface.target(&mut pop, mini, blur, fade)?;
+                let previous = popup.0;
+                let surface = toast_surface.target(&composition, &mut popup.0, mini, blur, fade)?;
+                let pop = popup.0;
+                let toast_alpha = toast_surface.alpha(app.alpha(), blur);
                 if pop != previous {
                     // A fresh layered window needs a full frame, even at steady opacity.
                     last_toast = None;
@@ -2154,7 +2503,8 @@ pub fn run(mode: &str) -> Result<()> {
                     app.work.is_some(),
                     app.fresh_measurement,
                     app.proxy_fresh,
-                    app.alpha(),
+                    toast_alpha,
+                    app.look.background,
                     app.look.art,
                     app.look.motion,
                     app.look.animate_art,
@@ -2172,22 +2522,22 @@ pub fn run(mode: &str) -> Result<()> {
                     #[cfg(feature = "terminal")]
                     if toast_frame != Some(app.art_index()) {
                         if let Some(region) = app.terminal_animation(mini, Toast) {
-                            mini.show_art(surface, app.alpha(), region);
+                            mini.show_art(surface, toast_alpha, region);
                         }
                     }
                 } else if !terminal && steady {
                     if notice.is_none() && last_toast != Some(key) {
                         app.refresh_report(mini, Toast, false, |c, area| {
-                            c.show_art(surface, app.alpha(), area);
+                            c.show_art(surface, toast_alpha, area);
                         });
                     }
                     if app.look.animate_art && matches!(app.look.art, 0 | 1) {
                         let region = app.refresh_art(mini, Toast);
-                        mini.show_art(surface, app.alpha(), region);
+                        mini.show_art(surface, toast_alpha, region);
                     }
                 } else {
                     app.render(mini, Toast);
-                    mini.show(surface, app.alpha(), fade);
+                    mini.show(surface, toast_alpha, fade);
                 }
                 #[cfg(feature = "terminal")]
                 {
@@ -2205,20 +2555,25 @@ pub fn run(mode: &str) -> Result<()> {
                         app.login.mark("окно уведомления показано");
                     }
                 }
-            } else if IsWindowVisible(pop) != 0 {
+            } else if IsWindowVisible(popup.0) != 0 {
                 toast_surface.dismiss();
                 last_toast = None;
                 shown = false;
                 toast_canvas = None;
                 toast_press = None;
-                SetWindowPos(pop, null_mut(), 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                SetWindowPos(
+                    popup.0,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
             }
         }
         drop(toast_surface);
         drop(main_surface);
-        DestroyWindow(pop);
-        DestroyWindow(h);
         Ok(())
     }
 }
@@ -2389,9 +2744,21 @@ fn bar_height(v: i32, max: i32) -> i32 {
     if v <= 0 {
         0
     } else {
-        ((v * 44 + max / 2) / max.max(1)).clamp(1, 44)
+        let max = i64::from(max).max(1);
+        ((i64::from(v) * 44 + max / 2) / max).clamp(1, 44) as i32
     }
 }
+#[test]
+fn malformed_profile_titles_can_still_be_rendered() {
+    let mut app = App::new(true);
+    let mut canvas = Canvas::scaled(340, 144, 1.);
+    for title in ["", " ALT123456789012", "Профиль ALT42"] {
+        app.alt = title.into();
+        canvas.start();
+        app.profile_title(&mut canvas, 5, 5, 290, 65);
+    }
+}
+
 #[test]
 fn shared_scale() {
     let mut a = App::new(true);
@@ -2411,6 +2778,8 @@ fn shared_scale() {
     }
     assert_eq!(bar_height(200, 500), 18);
     assert_eq!(bar_height(120, 120), 44);
+    assert_eq!(bar_height(i32::MAX, i32::MAX), 44);
+    assert_eq!(bar_height(i32::MAX / 2, i32::MAX), 22);
     assert_eq!(bar_height(-1, 500), 0);
 }
 
@@ -2429,6 +2798,68 @@ fn no_auto_update_when_disabled_or_hidden() {
 }
 
 #[test]
+fn newest_detailed_measurement_wins_and_old_single_samples_do_not_override_it() -> Result<()> {
+    let dir = env::temp_dir().join(format!("hz-measurements-{}", stamp()));
+    fs::create_dir(&dir)?;
+    let now = SystemTime::now();
+    let put = |name: &str, data: &str, seconds| -> Result<()> {
+        let path = dir.join(name);
+        fs::write(&path, data)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_modified(now - Duration::from_secs(seconds))?;
+        Ok(())
+    };
+    let mut a = App::new(true);
+    a.profile.alt = "general (ALT7)".into();
+    let restore = |a: &mut App| {
+        a.restore_measurement(App::measurement_files(&dir, &dir).into_iter().map(read));
+    };
+    put(
+        "rust-result.txt",
+        "100\nок\nALT7|2|10,11|20,21|30,31\n11:00",
+        180,
+    )?;
+    put(
+        "result.txt",
+        "100\nок\nALT7|2|26,27|21,22|31,32\n11:01",
+        120,
+    )?;
+    put("monitor-result.txt", "100\nок\nALT7|1|33|34|35\n11:02", 60)?;
+    restore(&mut a);
+    assert_eq!(a.data[0], [26, 27]);
+    put("result.txt", "100\nок\nALT7|1|12|23|34\n11:01", 120)?;
+    restore(&mut a);
+    assert_eq!(a.data[0], [10, 11]);
+    put("settings-changed", "", 150)?;
+    restore(&mut a);
+    assert_eq!(a.data[0], [33]);
+    put("settings-changed", "", 10)?;
+    restore(&mut a);
+    assert!(a.data[0].is_empty());
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn final_proxy_report_is_drained_even_if_delivered_after_the_last_tick() {
+    let mut a = App::new(true);
+    let slot = Mutex::new(None);
+    a.drain_proxy_result(&slot);
+    let before = a.revision;
+    *slot.lock().unwrap() = Some(("готов".into(), "v1".into()));
+    a.drain_proxy_result(&slot);
+    assert!(a.proxy_fresh);
+    assert_eq!(a.tg_status, "готов");
+    assert_eq!(a.tg_version, "v1");
+    assert_eq!(a.revision, before.wrapping_add(1));
+    assert!(slot.lock().unwrap().is_none());
+    a.drain_proxy_result(&slot);
+    assert_eq!(a.revision, before.wrapping_add(1));
+}
+
+#[test]
 fn failed_scan_restores_only_verified_measurements() {
     let mut a = App::new(true);
     a.profile.alt = "general (ALT7)".into();
@@ -2441,7 +2872,10 @@ fn failed_scan_restores_only_verified_measurements() {
         "100\nготово\nALT7|3|10,20|50|40\n12:10".into(),
         "100\nготово\nALT7|1|25|32|54\n12:00".into(),
     ]);
-    assert_eq!((&*a.alt, &*a.when, &*a.status), ("ALT7","12:00","ошибка запуска"));
+    assert_eq!(
+        (&*a.alt, &*a.when, &*a.status),
+        ("ALT7", "12:00", "ошибка запуска")
+    );
     assert_eq!(a.data[0], [25]);
     assert_eq!(a.progress, -1);
     a.restore_measurement(std::iter::empty());
@@ -2454,8 +2888,17 @@ fn eye_history() {
     let mut c = Canvas::new(912, 608);
     a.setup = false;
     a.render(&mut c, Main);
-    for (x, id) in [(24, "check"), (316, "scan"), (504, "connected"), (556, "history"), (608, "updates")] {
-        assert!(c.hits.iter().any(|(r, name)| name == id && r.left == x && r.top == 512));
+    for (x, id) in [
+        (24, "check"),
+        (316, "scan"),
+        (504, "connected"),
+        (556, "history"),
+        (608, "updates"),
+    ] {
+        assert!(c
+            .hits
+            .iter()
+            .any(|(r, name)| name == id && r.left == x && r.top == 512));
     }
     c.snap("connected");
     a.act(null_mut(), "history").unwrap();
@@ -2499,11 +2942,19 @@ fn eye_history() {
     );
     assert!(a.history_stamp.contains("23.12 20:31:40"));
     assert_eq!(a.rows.iter().filter(|(_, s)| !s[0].is_empty()).count(), 2);
-    a.populate_history(&names, "ALT\nEXP\nFAKE TLS AUTO ALT4", "25.12 03:15:15".into());
+    a.populate_history(
+        &names,
+        "ALT\nEXP\nFAKE TLS AUTO ALT4",
+        "25.12 03:15:15".into(),
+    );
     assert_eq!(a.not_started.len(), 3);
     assert!(a.rows.iter().all(|(_, s)| s[0].is_empty()));
     assert!(a.history_stamp.contains("не запущено 3"));
-    a.populate_history(&names, "ALT\nEXP|3|22,20,21|19,22,17|42,36,39", "25.12 03:16:00".into());
+    a.populate_history(
+        &names,
+        "ALT\nEXP|3|22,20,21|19,22,17|42,36,39",
+        "25.12 03:16:00".into(),
+    );
     assert_eq!(a.not_started, ["ALT"]);
     assert_eq!(a.rows.iter().filter(|(_, s)| !s[0].is_empty()).count(), 1);
     let all: Vec<_> = (1..=24).map(|i| format!("general (ALT{i})")).collect();
@@ -2519,6 +2970,7 @@ fn eye_history() {
 
 #[test]
 fn animation_during_drag() {
+    // SAFETY: The drag test owns the hidden window and uses it on its creating thread.
     unsafe {
         let h = create("HappyZapret.HiddenDragTest", false);
         assert!(!h.is_null());
@@ -2549,8 +3001,10 @@ fn animation_during_drag() {
             app.render(&mut c, Main);
             frames.insert(app.frame);
         }
-        let mut up = MSG::default();
-        up.message = WM_LBUTTONUP;
+        let up = MSG {
+            message: WM_LBUTTONUP,
+            ..Default::default()
+        };
         assert!(drag.handle(h, &up));
         assert_ne!(GetCapture(), h);
         KillTimer(h, 1);
@@ -2560,13 +3014,29 @@ fn animation_during_drag() {
 }
 
 #[test]
+fn ui_window_drops_on_early_error() {
+    fn fail_after_creation(handle: &mut HWND) -> Result<()> {
+        // SAFETY: the hidden window is owned by a guard in this same scope.
+        let window = UiWindow(unsafe { create("HappyZapret.WindowErrorTest", false) });
+        *handle = window.0;
+        bail!("test early return")
+    }
+    let mut handle = null_mut();
+    assert!(fail_after_creation(&mut handle).is_err());
+    assert!(!handle.is_null());
+    // SAFETY: IsWindow checks the handle value without dereferencing it.
+    assert_eq!(unsafe { IsWindow(handle) }, 0);
+}
+
+#[test]
 fn navigation_preserves_window() {
+    // SAFETY: The window and all RECT output buffers are owned by this test thread.
     unsafe {
         let h = create("HappyZapret.NavTest", false);
         assert!(!h.is_null());
         let mut cache = None;
         let mut current = Main;
-        Main.canvas(h, &mut current, &mut cache);
+        Main.canvas(h, &mut current, &mut cache).unwrap();
         let mut r = RECT::default();
         GetWindowRect(h, &mut r);
         let pos = (r.left + 3, r.top + 3);
@@ -2583,7 +3053,7 @@ fn navigation_preserves_window() {
         for page in [
             Settings, Updates, Folders, Details, Table, Diag, Main, Compact, Settings, Main,
         ] {
-            page.canvas(h, &mut current, &mut cache);
+            page.canvas(h, &mut current, &mut cache).unwrap();
             GetWindowRect(h, &mut r);
             assert_eq!((r.left, r.top), pos);
             if page != Compact {
@@ -2708,10 +3178,7 @@ fn art_size_comparison() {
             let x = i as i32 * 260;
             c.girl(&art, x + (260 - w) / 2, 100 - w * 5 / 12, frame, w);
             c.text(
-                x,
-                204,
-                260,
-                16,
+                (x, 204, 260, 16),
                 &format!("{w} × {}", w * 5 / 6),
                 255,
                 true,
@@ -2772,6 +3239,7 @@ c.snap(&format!("toast-{name}"));
 
 #[test]
 fn minimize_keeps_settings() {
+    // SAFETY: The test creates, manipulates and destroys the same window here.
     unsafe {
         let h = create("HappyZapret.MinimizeTest", false);
         assert!(!h.is_null());
@@ -2866,13 +3334,14 @@ fn partial_matches_full() {
 #[ignore]
 fn backdrop_lab() {
     use windows_sys::Win32::Graphics::Gdi::*;
+    // SAFETY: Both windows and the GDI capture objects stay on the creating thread.
     unsafe {
         let bg = create("HappyLab.Pattern", true);
         let h = create("HappyLab.Surface", false);
         let mut pattern = Canvas::scaled(400, 300, 1.);
         pattern.start();
         for x in 0..400 {
-            if x < 150 || (x >= 200 && x < 300 && (x / 5) % 2 == 0) {
+            if x < 150 || ((200..300).contains(&x) && (x / 5) % 2 == 0) {
                 pattern.fill(x, 0, 1, 300, 255)
             }
         }
@@ -2882,7 +3351,7 @@ fn backdrop_lab() {
         let mut c = Canvas::scaled(340, 240, 1.);
         c.start();
         SetWindowPos(h, HWND_TOPMOST, 190, 190, 340, 240, SWP_NOACTIVATE);
-        windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
+        let composition = UiComposition::new();
         c.fill(284, 25, 30, 165, 255);
         let mut b = Surface::default();
         for (mode, blur) in [
@@ -2894,7 +3363,7 @@ fn backdrop_lab() {
             (15, 0),
             (60, 100),
         ] {
-            let child = b.target(h, blur, 255);
+            let child = b.target(&composition, h, blur, 255);
             assert!(b.available());
             ShowWindow(h, SW_SHOWNOACTIVATE);
             for _ in 0..12 {
@@ -2948,7 +3417,7 @@ fn backdrop_lab() {
         {
             c.start();
 
-            let child = b.target(h, strength, fade);
+            let child = b.target(&composition, h, strength, fade);
             for _ in 0..10 {
                 let mut m = MSG::default();
                 while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -2967,7 +3436,9 @@ fn backdrop_lab() {
         for i in 0..4 {
             let area = &bytes[320 * (100 * i + 30)..320 * (100 * i + 95)];
             let edge = area
-                .chunks_exact(320)
+                .as_chunks::<320>()
+                .0
+                .iter()
                 .flat_map(|row| row[15..305].windows(2))
                 .map(|p| p[0].abs_diff(p[1]))
                 .max()
@@ -2991,6 +3462,14 @@ fn backdrop_lab() {
 #[test]
 fn stars_default_and_setup() {
     assert_eq!(Look::parse("").art, 1);
+    assert_eq!(
+        Look::parse("15 missing 75 0 0 1").opacity,
+        Look::default().opacity
+    );
+    assert_eq!(
+        Look::parse("15 75 0 0 1 3").opacity,
+        Look::default().opacity
+    );
     assert_eq!(Look::parse("15 3 0 0 1").blur, 65);
     assert_eq!(Look::parse("15 75 0 0 1").opacity, 15);
     assert_eq!(Look::parse("15 75 0 0 1").blur, 75);
@@ -3026,14 +3505,14 @@ fn stars_default_and_setup() {
 
 #[test]
 fn legacy_appearance_and_explicit_zero() {
-    for (text, glass, expected) in [
-        ("90 0 1 0 1", 0, (40, 75)),
-        ("90 0 1 0 1 v2", 0, (90, 0)),
-        ("90 0 1 0 1", 2, (90, 0)),
-        ("42 1 1 0 1", 0, (40, 75)),
-        ("", 0, (40, 75)),
+    for (text, background, expected) in [
+        ("90 0 1 0 1", Background::Blur, (65, 75)),
+        ("90 0 1 0 1 v2", Background::Blur, (90, 0)),
+        ("90 0 1 0 1", Background::Black, (90, 0)),
+        ("42 1 1 0 1", Background::Blur, (65, 75)),
+        ("", Background::Blur, (65, 75)),
     ] {
-        let l = Look::from_saved(text, glass);
+        let l = Look::from_saved(text, background);
         assert_eq!((l.opacity, l.blur), expected);
     }
 }
@@ -3058,7 +3537,7 @@ fn header_alignment_and_orbit() {
                         .any(|(x, v)| (x < (42. * scale) as usize) == left && *v > 0)
                 })
                 .map(|(y, _)| y);
-            rows.next().unwrap() + rows.last().unwrap()
+            rows.next().unwrap() + rows.next_back().unwrap()
         };
         assert_eq!(center(true), center(false));
         for p in [Main, Setup, Compact] {
@@ -3124,7 +3603,7 @@ fn progress_regions_match_full_frames() {
             a.look = Look::default();
             a.look.motion = false;
             a.timer = CheckTimer::Done(68);
-            let (w,h) = page.size();
+            let (w, h) = page.size();
             let mut c = Canvas::scaled(w, h, scale);
             let mut full = Canvas::scaled(w, h, scale);
             a.render(&mut c, page);
@@ -3181,17 +3660,26 @@ fn search_button_widths() {
             a.render(&mut c, Settings);
             assert_eq!(c.hits.iter().filter(|(_, name)| name == "width").count(), 1);
             for (id, x, y, w) in [
-                ("art0", 24, 360, 207), ("motion", 24, 408, 207),
-                ("art-motion", 243, 408, 207), ("compact", 462, 408, 426),
-                ("auto_update", 24, 456, 426), ("tg_start", 462, 456, 426),
-                ("width", 24, 504, 207), ("watch-toggle", 243, 504, 207),
-                ("swap-mode", 462, 504, 426), ("defaults", 24, 552, 207),
-                ("close", 681, 552, 207), ("sample", 462, 263, 426),
+                ("art0", 24, 360, 207),
+                ("motion", 24, 408, 207),
+                ("art-motion", 243, 408, 207),
+                ("compact", 462, 408, 426),
+                ("auto_update", 24, 456, 426),
+                ("tg_start", 462, 456, 426),
+                ("width", 24, 504, 207),
+                ("watch-toggle", 243, 504, 207),
+                ("swap-mode", 462, 504, 426),
+                ("defaults", 24, 552, 207),
+                ("close", 681, 552, 207),
+                ("sample", 462, 263, 426),
             ] {
                 let px = |v: i32| (v as f64 * scale).round() as i32;
-                assert!(c.hits.iter().any(|(r, key)| key == id &&
-                    (r.left, r.top, r.right, r.bottom) == (px(x), px(y), px(x+w), px(y+36))
-                ), "{id} at {scale}");
+                assert!(
+                    c.hits.iter().any(|(r, key)| key == id
+                        && (r.left, r.top, r.right, r.bottom)
+                            == (px(x), px(y), px(x + w), px(y + 36))),
+                    "{id} at {scale}"
+                );
             }
             if scale == 1.25 && n == 2 {
                 c.snap("settings125");

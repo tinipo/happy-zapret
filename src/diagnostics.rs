@@ -54,12 +54,15 @@ fn tls_times(line: &str) -> String {
     let mut fields = line.split_whitespace();
     let code = fields.next().unwrap_or("—");
     let mut next = || {
-        fields
+        let seconds = fields
             .next()?
             .parse::<f64>()
             .ok()
-            .filter(|x| x.is_finite() && *x >= 0.)
-            .map(|x| (1000. * x).round() as u64)
+            .filter(|x| x.is_finite() && *x >= 0.)?;
+        let elapsed = Duration::try_from_secs_f64(seconds).ok()?;
+        elapsed
+            .checked_add(Duration::from_micros(500))
+            .map(|d| d.as_millis())
     };
     match (next(), next()) {
         (Some(tls), Some(total)) => format!("{code} · {tls} / {total} мс"),
@@ -70,6 +73,8 @@ fn tls_times(line: &str) -> String {
 fn diagnostic_units() {
     assert_eq!(tls_times("204 0.4551 0.6160"), "204 · 455 / 616 мс");
     assert_eq!(tls_times("200"), "Нет данных");
+    assert_eq!(tls_times("200 0.0005 0.0015"), "200 · 1 / 2 мс");
+    assert_eq!(tls_times("200 1e99 1"), "Нет данных");
 }
 fn transfer() -> Result<String> {
     let c = reqwest::blocking::Client::builder()
