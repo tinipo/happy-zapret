@@ -1,8 +1,15 @@
 impl App {
+    fn report_recording(&self) -> bool {
+        #[cfg(feature = "motion-preview")]
+        if MOTION_PREVIEW {
+            return self.preview.recording;
+        }
+        support::enabled()
+    }
     fn report_page(&self, c: &mut Canvas) {
         self.brand(c, Support);
         c.text((408, 18, 330, 16), "отчёт о работе", 238, true, true, 0);
-        let recording = support::enabled();
+        let recording = self.report_recording();
         let failed = support::failed();
         let armed = self.terminal.clear_armed.is_some_and(|t| t.elapsed() < ms(8000));
         let (label, note) = if failed {
@@ -37,6 +44,9 @@ impl App {
         c.text((34, 321, 844, 14), "в отчёте — время, версия, профиль, проверки, задержки, ошибки и смена активного окна.", 210, true, false, 0);
         c.text((34, 347, 844, 14), "имена, ip-адреса, пути и чат не записываем. после 512 киб удаляем старые записи.", 210, true, false, 0);
         c.rule(34, 386, 844);
+        #[cfg(feature = "motion-preview")]
+        let session = if MOTION_PREVIEW { self.preview.session } else { support::game::active() };
+        #[cfg(not(feature = "motion-preview"))]
         let session = support::game::active();
         let (game, hint) = if session {
             ("завершить сбор cs2", "после выхода с сервера завершите сбор. игра останется открытой.")

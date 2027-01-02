@@ -212,10 +212,10 @@ impl App {
             c.t(34, 124, 810, 27, title);
             c.t(34, 187, 822, 15, hint);
             c.t(34, 298, 810, 16, &self.status);
-            prog(c, 34, 354, 844, self.progress);
+            self.paint_meter(c, Updates);
             c.text(
                 (34, 376, 844, 16),
-                &format!("{}%", self.progress.max(0)),
+                &format!("{}%", self.display_percent()),
                 c.accent,
                 true,
                 true,
@@ -296,6 +296,9 @@ impl App {
                 0,
             );
             c.text((74, y + 27, 278, 14), row.version, 191, true, false, 0);
+            if self.terminal.changing == row.switch && self.terminal.pulse().is_some() {
+                self.update_sparks(c, i);
+            }
             let text = if row.checking {
                 "проверяю…"
             } else if row.status.is_empty() {

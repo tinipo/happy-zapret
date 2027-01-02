@@ -113,7 +113,7 @@ impl App {
         if self.progress < 0 {
             c.link(726, 456, 152, 38, "[ подробнее ]", "error-more");
         }
-        prog(c, 34, 501, 844, self.progress);
+        self.paint_meter(c, Setup);
         c.rule(34, 536, 844);
         let tip = if busy {
             "дождитесь завершения установки"

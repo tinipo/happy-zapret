@@ -59,11 +59,25 @@ impl App {
         }
     }
     fn inform(&mut self, title: &str, line: &str, hint: &str, duration: u64) {
+        #[cfg(feature = "terminal")]
+        {
+            self.terminal.toast_fx = ToastFx {
+                changed: Some(Instant::now()),
+                ..Default::default()
+            };
+        }
         self.login.notice = false;
         self.notice = Some([title.into(), line.into(), hint.into()]);
         self.toast = true;
         self.until = Instant::now().checked_add(ms(duration));
         self.revision = self.revision.wrapping_add(1);
+    }
+    fn switched_notice(&mut self, _old: &str, new: &str) {
+        self.inform("замена выполнена", new, "новый профиль прошёл проверку", 3800);
+        #[cfg(feature = "terminal")]
+        if !_old.is_empty() && _old != new {
+            self.terminal.toast_fx.previous = Some(_old.to_owned());
+        }
     }
     fn stale_offer(&mut self, live: Option<search::OfferTicket>) {
         support::event("пропуск · нет подтверждённого предложения");
@@ -232,18 +246,20 @@ impl App {
                 "автозамена · переключаю профиль",
                 4500,
             );
-        } else if msg.ends_with(" · замена выполнена") {
+        } else if let Some(expected) = msg.strip_suffix(" · замена выполнена").filter(|name| {
+            s.lines().next() == Some("100") && !name.is_empty()
+                && s.lines().nth(2).is_some_and(|row| {
+                    row.split_once('|').is_some_and(|(alt, _)| alt == *name)
+                        && !parse(row)[0].is_empty()
+                })
+        }) {
+            let previous = short(&self.profile.alt).to_owned();
             self.apply(s);
             support::samples("замена выполнена", &self.alt, &self.data);
             if !cfg!(feature = "terminal") {
                 self.timer = CheckTimer::Idle;
             }
-            self.inform(
-                "замена выполнена",
-                &self.alt.clone(),
-                "новый профиль прошёл проверку",
-                3800,
-            );
+            self.switched_notice(&previous, expected);
         } else if self.job == "watch" && msg == "Сеть недоступна · профиль сохранён" {
             // Periodic offline ticks should not interrupt the user every 15 seconds.
             self.status = msg.to_owned();
@@ -256,7 +272,17 @@ impl App {
                 self.status = msg.to_owned();
                 self.progress = -1;
             }
-            self.inform("замена не выполнена", "ошибка проверки", msg, 5500);
+            // A worker report ends with an empty data row and the clock.
+            // Locally generated errors may contain additional lines of text.
+            let details = s.strip_prefix("-1\n").unwrap_or(msg);
+            let details = details.rsplit_once("\n\n")
+                .filter(|(_, stamp)| {
+                    stamp.len() == 14 && stamp.bytes().zip(b"00.00 00:00:00").all(|(c, mask)| {
+                        if *mask == b'0' { c.is_ascii_digit() } else { c == *mask }
+                    })
+                })
+                .map_or(details, |(text, _)| text).trim_end();
+            self.inform("замена не выполнена", "ошибка проверки", details, 5500);
         } else if msg == "ожидание замены" {
             support::event("ожидание подтверждения");
         } else if msg == "лучшей замены нет" {

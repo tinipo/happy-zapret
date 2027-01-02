@@ -2,6 +2,8 @@
 mod terminal_tests {
     use super::*;
     include!("terminal_regressions.rs");
+    include!("menu_motion_tests.rs");
+    include!("toast_tests.rs");
     include!("display_tests.rs");
     include!("renderer_cost.rs");
     include!("screen_previews.rs");

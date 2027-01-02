@@ -31,6 +31,8 @@ impl App {
                     | "releases"
                     | "open"
                     | "dismiss"
+                    | "toast-next"
+                    | "toast-prev"
                     | "cancel"
                     | "min"
                     | "watch-toggle"
@@ -82,6 +84,7 @@ impl App {
         #[cfg(feature = "terminal")]
         let blocked = blocked
             || (self.terminal.offline
+                && !MOTION_PREVIEW
                 && !offline_action(id)
                 && !matches!(id, "trans" | "strength"));
         !blocked

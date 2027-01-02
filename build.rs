@@ -172,9 +172,15 @@ fn main() -> Build<()> {
     ] {
         d(&mut fixed, n)
     }
+    // The local demo must not pass the installed app's update identity check.
+    let product = if cfg!(feature = "motion-preview") {
+        "happy zapret - ASCII preview"
+    } else {
+        "happy zapret"
+    };
     let strings = [
-        ("FileDescription", "happy zapret"),
-        ("ProductName", "happy zapret"),
+        ("FileDescription", product),
+        ("ProductName", product),
         ("FileVersion", v),
         ("ProductVersion", v),
     ]

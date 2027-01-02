@@ -1,4 +1,4 @@
-param([switch]$Test,[string]$Sdk)
+param([switch]$Test,[string]$Sdk,[switch]$MotionPreview)
 $ErrorActionPreference='Stop'
 Push-Location $PSScriptRoot
 $previousFlags=$env:CARGO_ENCODED_RUSTFLAGS
@@ -17,15 +17,25 @@ try {
         '-C', 'target-feature=+crt-static',
         "--remap-path-prefix=$registry=cargo/registry"
     ) -join [char]31
-    cargo build --locked --release --target $target
+    $buildOptions = @()
+    $fileName = 'happy-zapret-setup.exe'
+    if ($MotionPreview) {
+        $buildOptions = @('--features', 'motion-preview')
+        $fileName = 'happy-zapret-ascii-test.exe'
+    }
+    cargo build --locked --release --target $target @buildOptions
     if ($LASTEXITCODE) {throw 'Build failed'}
     if ($Test) {
-        cargo test --locked --release --target $target
+        cargo test --locked --release --target $target @buildOptions
         if ($LASTEXITCODE) {throw 'Tests failed'}
     }
     New-Item -ItemType Directory -Force bin | Out-Null
-    Copy-Item "target\$target\release\happy-zapret-setup.exe" bin -Force
-    Get-FileHash bin\happy-zapret-setup.exe
+    $binary = Get-Item -LiteralPath "target\$target\release\happy-zapret-setup.exe"
+    $expectedProduct = if ($MotionPreview) { 'happy zapret - ASCII preview' } else { 'happy zapret' }
+    if ($binary.VersionInfo.ProductName -ne $expectedProduct) { throw 'Unexpected product name' }
+    $dest = Join-Path 'bin' $fileName
+    Copy-Item -LiteralPath $binary.FullName -Destination $dest -Force
+    Get-FileHash -LiteralPath $dest
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS=$previousFlags
     Pop-Location

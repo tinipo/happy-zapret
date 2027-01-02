@@ -1,6 +1,9 @@
 #[cfg(test)]
 include!("terminal_tests.rs");
 include!("terminal_interaction.rs");
+include!("menu_motion.rs");
+include!("toast_motion.rs");
+include!("toast_text.rs");
 include!("terminal_views.rs");
 include!("support_ui.rs");
 include!("controls.rs");
@@ -76,6 +79,9 @@ struct Terminal {
     unknown: bool,
     effect: Option<Instant>,
     changing: String,
+    flight: Option<Flight>,
+    meter: SmoothMeter,
+    toast_fx: ToastFx,
     message: Option<(String, usize)>,
     app_status: String,
     update_errors: [Option<String>; 3],
@@ -192,6 +198,11 @@ fn width_value(id: &str) -> Option<usize> {
 impl App {
     fn start_terminal(&mut self) {
         self.terminal.enabled = true;
+        #[cfg(feature = "motion-preview")]
+        if MOTION_PREVIEW {
+            self.init_preview();
+            return;
+        }
         self.load_update_choices(&home());
         if !self.setup {
             self.refresh_running_state();
@@ -271,28 +282,6 @@ impl App {
                 self.terminal.show_error(text.clone())
             }
             return Ok(true);
-        }
-        if self.look.motion
-            && (matches!(
-                id,
-                "bg-blur"
-                    | "bg-black"
-                    | "art0"
-                    | "art1"
-                    | "art2"
-                    | "art3"
-                    | "threads1"
-                    | "threads2"
-                    | "threads4"
-                    | "watch-toggle"
-                    | "swap-mode"
-                    | "compact"
-                    | "auto"
-                    | "tg_start"
-            ) || id.starts_with("color-"))
-        {
-            self.terminal.effect = Some(Instant::now());
-            self.terminal.changing = id.into();
         }
         if let Some(width) = width_value(id) {
             let mut cfg = self.search;
@@ -445,6 +434,9 @@ impl App {
         }
     }
     fn terminal_animation(&self, c: &Canvas, page: Page) -> Option<(i32, i32, i32, i32)> {
+        if page == Toast && c.expanded_toast {
+            return None;
+        }
         if (!self.look.animate_art && !self.terminal.zoom)
             || self.look.art >= 2
             || self.terminal.still.is_some()
@@ -542,7 +534,7 @@ impl App {
         if !mini {
             c.text(
                 (190, 20, 84, 14),
-                &format!("v{VERSION}"),
+                if MOTION_PREVIEW { "тест · 03" } else { concat!("v", env!("CARGO_PKG_VERSION")) },
                 191,
                 true,
                 false,
@@ -613,7 +605,7 @@ impl App {
                 "остановлен"
             } else if self.work.is_none() && self.terminal.unknown {
                 "статус неизвестен"
-            } else if self.work.is_some() && self.job!="watch" || mini {
+            } else if self.progress_visible() || mini {
                 "профиль"
             } else {
                 "активный профиль"
@@ -687,12 +679,17 @@ impl App {
             false,
             0,
         );
-        let line = y + if mini { 70 } else { 107 };
-        c.fill(qx, line, qw, 3, 56);
-        if q > 0 {
-            c.fill(qx, line, qw * q / 100, 3, c.accent)
-        }
+        let (_, line, _, _) = Self::quality_bar(c, mini, q, self.reveal_step());
         c.target(qx, y, qw, line - y + 9, "rating");
+    }
+    fn quality_bar(c: &Canvas, mini: bool, score: i32, step: i32) -> Strip {
+        let (x, y, w) = if mini { (188, 124, 92) } else { (363, 197, 143) };
+        c.fill(x, y, w, 3, 56);
+        let width = w * score.clamp(0, 100) * step.clamp(0, BAR_STEPS) / (100 * BAR_STEPS);
+        if width > 0 {
+            c.fill(x, y, width, 3, c.accent);
+        }
+        (x, y, w, 3)
     }
     fn metric_rect(i: usize, mini: bool) -> (i32, i32, i32, i32, i32) {
         if mini {
@@ -824,7 +821,7 @@ impl App {
         c.text((right - 82, y, 82, 14), &time, c.accent, true, true, 2);
     }
     fn status_line(&self, c: &mut Canvas, mini: bool, stats: &ProfileStats<'_>) {
-        let running = self.work.is_some() && self.job!="watch";
+        let running = self.progress_visible();
         if let Some(p) = &self.terminal.pending {
             c.text((34, 396, 726, 14), &p.warning(), c.accent, true, false, 0);
             c.link(758, 387, 120, 38, "[ отмена ]", "disarm");
@@ -832,10 +829,12 @@ impl App {
         }
         let text = if self.job=="watch" {
             "проверяю связь в фоне".to_owned()
+        } else if self.job=="accept" {
+            "перепроверка перед заменой".to_owned()
         } else if self.job=="service-ui" {
             self.status.clone()
         } else if running {
-            format!("{} · {}%", self.status, self.progress.max(0))
+            format!("{} · {}%", self.status, self.display_percent())
         } else if let Some(bar) = c.hot.strip_prefix("bar") {
             bar.split_once(':')
                 .and_then(|(i, j)| {
@@ -927,13 +926,11 @@ impl App {
         } else {
             c.text((x, y, w - tw, 14), &text, 210, true, false, 0);
         }
-        if running && !matches!(self.job.as_str(),"watch"|"service-ui") {
-            prog(c, x, y + 26, w, self.progress)
-        }
+        self.paint_meter(c, if mini {Compact} else {Main});
     }
     fn terminal_main(&self, c: &mut Canvas) {
         let stats = ProfileStats::new(&self.data);
-        let busy = self.work.is_some() && self.job!="watch";
+        let busy = self.progress_visible();
         let available = |id| if busy { "" } else { id };
         self.brand(c, Main);
         c.link(404, 10, 106, 38, "компактно", available("small"));
@@ -1017,24 +1014,18 @@ impl App {
             if only.is_some_and(|selected| selected != id) {
                 continue;
             }
-            let label = if self.terminal.changing == id && self.look.motion {
-                self.terminal
-                    .pulse()
-                    .map(|glyph| {
-                        format!(
-                            "[{glyph}] {}",
-                            label.split_once("] ").map_or(label.as_str(), |v| v.1)
-                        )
-                    })
-                    .unwrap_or(label)
-            } else {
-                label
-            };
             let x = 34 + 428 * (i % 2) as i32;
             let y = 343 + 49 * (i / 2) as i32;
             area = Some((x, y, 416, 38));
             c.button((x, y, 416, 38), &label, if self.action_blocked(id) { "" } else { id }, 0);
+            self.switch_sparks(c, id, (x, y, 416, 38));
         }
+        area
+    }
+    fn art_toggle(&self, c: &mut Canvas) -> Strip {
+        let area = (532, 263, 139, 36);
+        c.button(area, &checked(self.look.animate_art, "анимация"), "art-motion", 0);
+        self.switch_sparks(c, "art-motion", area);
         area
     }
     fn patch_option(&self, c: &mut Canvas, page: Page) -> Option<(i32, i32, i32, i32)> {
@@ -1056,6 +1047,12 @@ impl App {
             c.fill(138, 78, 368, 36, 0);
             self.background_options(c);
             Some((138, 78, 368, 36))
+        } else if page == Updates {
+            UPDATE_SWITCHES.iter().position(|v| *v == id).map(|i| self.update_sparks(c,i))
+        } else if page == Settings && id == "art-motion" {
+            Some(self.art_toggle(c))
+        } else if page == Settings && id.starts_with("color-") {
+            Some(self.palette_sparks(c))
         } else if page == Settings && id.starts_with("art") {
             c.fill(138, 127, 368, 36, 0);
             self.art_options(c, 138, 127, true);
@@ -1102,6 +1099,9 @@ impl App {
             "custom-color",
         );
         self.graphic(c, Settings);
+        if self.look.motion && self.terminal.pulse().is_some() && self.terminal.changing.starts_with("color-") {
+            self.palette_sparks(c);
+        }
         for (y, l, v, max, on, minus, plus, id) in [
             (
                 224,
@@ -1142,12 +1142,7 @@ impl App {
                 0,
             );
         }
-        c.button(
-            (532, 263, 139, 36),
-            &checked(self.look.animate_art, "анимация"),
-            "art-motion",
-            0,
-        );
+        self.art_toggle(c);
         c.button((681, 263, 197, 36), "пример уведомления", if self.action_blocked("sample") { "" } else { "sample" }, 0);
         c.rule(34, 322, 844);
         self.settings_toggles(c, None);
@@ -1156,7 +1151,7 @@ impl App {
         c.label(260, 506, 198, 13, "профилей одновременно");
         let report_label = if support::failed() {
             "отчёт о работе · ошибка записи →"
-        } else if support::enabled() {
+        } else if self.report_recording() {
             "отчёт о работе · вкл →"
         } else {
             "отчёт о работе · выкл →"
@@ -1187,12 +1182,18 @@ impl App {
         c.t(48, 9, 180, 15, NAME);
         c.window_button(397, 2, 34, "dismiss");
         c.rule(18, 39, 412);
+        let frame = self.terminal.toast_fx.frame;
+        if self.look.motion {
+            if let Some(sweep) = frame.sweep {
+                sweep.draw(c, false);
+            }
+            if frame.plus > 0 {
+                c.text((276, 9, 28, 14), "[+]", spark_ink(c.accent, frame.plus), true, true, 1);
+            }
+        }
         self.graphic(c, Toast);
         if let Some([title, line, hint]) = &self.notice {
-            c.text((18, 64, 277, 19), title, 255, false, true, 0);
-            self.notice_text(c, line);
-            c.rule(18, 165, 412);
-            c.text((18, 178, 412, 15), hint, c.accent, false, true, 0);
+            self.toast_notice(c, title, line, hint);
         } else {
             self.toast_metrics(c);
             if let Some(s) = self.timer.seconds() {

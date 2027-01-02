@@ -45,6 +45,8 @@ mod service_ui_ops;
 mod ui;
 const NAME: &str = "happy zapret";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+// Unit tests opt into their own isolated fixtures independently of the binary.
+const MOTION_PREVIEW: bool = cfg!(all(feature = "motion-preview", not(test)));
 fn w(t: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     t.as_ref().encode_wide().chain([0]).collect()
@@ -97,12 +99,15 @@ fn missing_windows_folder_does_not_fall_back_to_the_working_directory() {
         paths().home.is_absolute() && paths().vault.is_absolute() && paths().system.is_absolute()
     );
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "motion-preview"))]
 static LAB_STATE: std::sync::OnceLock<P> = std::sync::OnceLock::new();
 fn vault() -> P {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "motion-preview"))]
     if let Some(dir) = LAB_STATE.get() {
         return dir.clone();
+    }
+    if MOTION_PREVIEW {
+        std::process::exit(1);
     }
     paths().vault.clone()
 }
@@ -110,9 +115,12 @@ fn exe() -> P {
     vault().join("happy zapret.exe")
 }
 fn home() -> P {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "motion-preview"))]
     if let Some(dir) = LAB_STATE.get() {
         return dir.clone();
+    }
+    if MOTION_PREVIEW {
+        std::process::exit(1);
     }
     paths().home.clone()
 }
@@ -463,7 +471,8 @@ fn cancelled() -> Result<()> {
     cancel::USER.check()
 }
 
-static FIXED: LazyLock<bool> = LazyLock::new(|| env::args().nth(1).as_deref() == Some("/fixed"));
+static FIXED: LazyLock<bool> =
+    LazyLock::new(|| !MOTION_PREVIEW && env::args().nth(1).as_deref() == Some("/fixed"));
 static STATUS: Mutex<String> = Mutex::new(String::new());
 // These channels hold replaceable UI snapshots only. Drop a stale snapshot
 // after an interrupted writer. Never use this for stateful transaction locks.
@@ -849,6 +858,15 @@ fn tray_background(mode: &str) -> bool {
     matches!(mode, "/monitor" | "/accept" | "/resume")
 }
 fn main() {
+    // The preview must not parse /setup, /fixed, /apply-update or tray commands.
+    #[cfg(feature = "motion-preview")]
+    if MOTION_PREVIEW {
+        if let Err(error) = ui::run_preview() {
+            alert(&format!("ASCII test · {error:#}"));
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = PATHS.as_ref() {
         if !*FIXED
             && !env::args()

@@ -319,6 +319,10 @@ impl App {
         self.revision = self.revision.wrapping_add(1);
     }
     fn primary_task(&self) -> (&'static str, &'static str) {
+        #[cfg(feature = "motion-preview")]
+        if self.preview_checking() {
+            return ("отменить", "preview-cancel");
+        }
         if self.job == "service-ui" {
             ("сервис занят", "")
         } else if self.job == "clear_pool" {
@@ -418,7 +422,7 @@ impl App {
                 506,
                 452,
                 38,
-                "[ просмотр · служба недоступна ]",
+                if MOTION_PREVIEW { "тест интерфейса · изменения до закрытия окна" } else { "[ просмотр · служба недоступна ]" },
                 "offline-notice",
             );
         } else if pending.is_some() || !self.offer_row(c, 506) {

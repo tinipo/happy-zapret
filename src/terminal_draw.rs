@@ -133,6 +133,24 @@ impl Canvas {
             WHITE
         }
     }
+    // Reuse the starfield's tiny ASCII alphabet so even a short spark
+    // has the same baseline on fractional DPI and never selects a font.
+    pub(super) fn spark(&self, x: i32, y: i32, ch: u8, ink: u32) {
+        let rows = match ch {
+            b'>' => [24, 12, 6, 3, 6, 12, 24],
+            b'<' => [3, 6, 12, 24, 12, 6, 3],
+            b'=' => [0, 0, 31, 0, 31, 0, 0],
+            _ => glyph(ch),
+        };
+        for (dy, mut row) in rows.into_iter().enumerate() {
+            while row != 0 {
+                let bit = row.trailing_zeros() as i32;
+                let len = (row >> bit).trailing_ones() as i32;
+                self.fill(x + 3 - bit - len, y + dy as i32 - 3, len, 1, ink);
+                row &= !(((1 << len) - 1) << bit);
+            }
+        }
+    }
     pub fn rule(&self, x: i32, y: i32, w: i32) {
         self.fill(x, y, w, 1, 77);
         for at in [x, x + w] {

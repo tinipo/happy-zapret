@@ -1,6 +1,10 @@
 //! Use the same terminal faces on a fresh machine, without installing fonts.
 use super::*;
 
+#[cfg(feature = "terminal")]
+#[path = "line_wrap.rs"]
+mod line_wrap;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Face {
     Body,

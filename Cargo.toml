@@ -1,10 +1,11 @@
 [package]
 name="happy-zapret-setup"
-version="2.7.0"
+version="2.7.1"
 edition="2021"
 [features]
 default = ["terminal"]
 terminal = []
+motion-preview = ["terminal"]
 
 [dependencies]
 tokio={version="1",features=["rt-multi-thread","time","net"]}
@@ -30,5 +31,5 @@ codegen-units=4
 
 
 [dev-dependencies]
-windows-sys={version="0.61",features=["Win32_System_ProcessStatus"]}
+windows-sys={version="0.61",features=["Win32_System_ProcessStatus","Win32_System_StationsAndDesktops"]}
 png="0.18"

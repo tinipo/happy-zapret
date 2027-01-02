@@ -25,6 +25,8 @@ pub struct Canvas {
     pub hot: String,
     #[cfg(feature = "terminal")]
     pub accent: u32,
+    #[cfg(feature = "terminal")]
+    pub expanded_toast: bool,
     pub hits: Vec<(RECT, String)>,
 }
 fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
@@ -260,6 +262,8 @@ impl Canvas {
                 hot: String::new(),
                 #[cfg(feature = "terminal")]
                 accent: 255,
+                #[cfg(feature = "terminal")]
+                expanded_toast: false,
                 hits: vec![],
             })
         }
@@ -269,6 +273,10 @@ impl Canvas {
     }
     pub fn start(&mut self) {
         self.hits.clear();
+        #[cfg(feature = "terminal")]
+        {
+            self.expanded_toast = false;
+        }
         self.labels.begin_frame();
         #[cfg(all(feature = "terminal", test))]
         self.clipped.clear();
@@ -934,6 +942,17 @@ impl Surface {
 }
 #[cfg(test)]
 impl Canvas {
+    #[cfg(feature = "terminal")]
+    pub(super) unsafe fn save_native_menu(&self, h: HWND, name: &str) {
+        // WM_PRINT on a test-owned window. No screen pixels are read.
+        SendMessageW(
+            h,
+            WM_PRINT,
+            self.dc as usize,
+            (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as isize,
+        );
+        self.terminal_capture(name);
+    }
     pub fn pixels(&self) -> Vec<u8> {
         // SAFETY: the test copies the entire checked, flushed DIB.
         unsafe {

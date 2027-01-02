@@ -44,6 +44,8 @@ unsafe extern "system" {
 }
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn SetForegroundWindow(h: H) -> i32;
+    fn SetWindowPos(h: H, after: H, x: i32, y: i32, w: i32, height: i32, flags: u32) -> i32;
     fn RegisterClassW(class: *const Class) -> u16;
     fn RegisterWindowMessageW(name: Ptr) -> u32;
     fn CreateWindowExW(
@@ -174,6 +176,13 @@ unsafe extern "system" fn proc(h: H, msg: u32, w: usize, l: H) -> H {
         }
         _ => return DefWindowProcW(h, msg, w, l),
     };
+    // Explorer delegates activation to the icon owner for deliberate mouse input.
+    // Pass that right on to the GUI child, never to the background commands.
+    if matches!(arg, "/menu" | "/trayopen") {
+        // SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE
+        SetWindowPos(h, 0, 0, 0, 0, 0, 0x57);
+        SetForegroundWindow(h);
+    }
     // A background timer or a global hotkey is not a request for the foreground.
     // The shell passes this value to the new process as its first show state.
     let show = match arg {
@@ -240,7 +249,22 @@ pub unsafe extern "system" fn entry() -> ! {
     if RegisterClassW(&class) == 0 {
         ExitProcess(1)
     }
-    DATA.hwnd = CreateWindowExW(0, name.as_ptr(), null, 0, 0, 0, 0, 0, 0, 0, i, 0);
+    // A zero-size, non-activating tool window can receive activation on a
+    // deliberate tray click. No taskbar button or visible content is created.
+    DATA.hwnd = CreateWindowExW(
+        0x80,
+        name.as_ptr(),
+        null,
+        0x80000000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        i,
+        0,
+    );
     DATA.size = 976;
     DATA.id = 1;
     DATA.flags = 7;

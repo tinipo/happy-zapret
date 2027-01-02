@@ -896,7 +896,10 @@ fn stable_versions() {
 }
 #[test]
 fn versions() {
-    assert!(happy_file(&env::current_exe().unwrap()));
+    assert_eq!(
+        happy_file(&env::current_exe().unwrap()),
+        !cfg!(feature = "motion-preview")
+    );
     assert!(newer("1.10", "1.9.9"));
     assert!(!newer("1.3", "1.3.0"));
     assert!(verify(b"bad", ZAP_HASH).is_err());

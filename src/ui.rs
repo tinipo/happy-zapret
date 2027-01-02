@@ -4,6 +4,11 @@ use std::thread::JoinHandle;
 use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
 #[path = "keyboard.rs"]
 mod keyboard;
+#[cfg(feature = "motion-preview")]
+#[path = "motion_preview.rs"]
+mod motion_preview;
+#[cfg(feature = "motion-preview")]
+pub(super) use motion_preview::run_preview;
 #[path = "toast_surface.rs"]
 mod toast_surface;
 use keyboard::{Keyboard, Target};
@@ -107,6 +112,8 @@ fn prog(c: &Canvas, x: i32, y: i32, width: i32, n: i32) {
     )
 }
 struct App {
+    #[cfg(feature = "motion-preview")]
+    preview: motion_preview::PreviewState,
     #[cfg(feature = "terminal")]
     terminal: Terminal,
     look: Look,
@@ -252,15 +259,34 @@ impl App {
     }
 
     fn new(setup: bool) -> Self {
-        let profile = Profile::load().unwrap_or_default();
+        let profile = if MOTION_PREVIEW {
+            Profile {
+                root: home(),
+                ..Default::default()
+            }
+        } else {
+            Profile::load().unwrap_or_default()
+        };
         let alt = short(&profile.alt).to_string();
-        let version = version(&profile.root);
-        let dirs = if setup { discover() } else { vec![] };
+        let version = if MOTION_PREVIEW {
+            "2.0.0".into()
+        } else {
+            version(&profile.root)
+        };
+        let dirs = if setup && !MOTION_PREVIEW {
+            discover()
+        } else {
+            vec![]
+        };
         let choice = dirs
             .first()
             .map(|x| x.display().to_string())
             .unwrap_or_default();
-        let fallback = Background::system();
+        let fallback = if MOTION_PREVIEW {
+            Background::Blur
+        } else {
+            Background::system()
+        };
         let look = if setup {
             Look {
                 background: fallback,
@@ -276,8 +302,10 @@ impl App {
         };
         // Snapshot display metadata only. The installer still verifies binaries
         // immediately before use, even if they changed while this page was open.
-        let proxy_path = tgpath();
+        let proxy_path = (!MOTION_PREVIEW).then(tgpath);
         let mut a = Self {
+            #[cfg(feature = "motion-preview")]
+            preview: Default::default(),
             search: search::Settings::load(),
             notice: None,
             accept_queued: None,
@@ -308,12 +336,12 @@ impl App {
             visible: true,
             toast: false,
             until: None,
-            auto: startup().is_ok_and(|p| p.exists()) || setup && !exe().exists(),
+            auto: MOTION_PREVIEW || startup().is_ok_and(|p| p.exists()) || setup && !exe().exists(),
             tg: true,
             tg_start: read(home().join("tg-start.txt")).trim() != "0",
             installed: false,
             setup_version: (setup && exe().is_file()).then(|| filever(&exe())),
-            setup_proxy: proxy_path.is_file(),
+            setup_proxy: proxy_path.as_ref().is_some_and(|p| p.is_file()),
             choice,
             dirs,
             history_stamp: String::new(),
@@ -339,7 +367,8 @@ impl App {
             alt,
             when: String::new(),
             tg_status: read(home().join("telegram-status.txt")),
-            tg_version: format!("v{}", filever(&proxy_path)),
+            tg_version: proxy_path
+                .map_or_else(|| "v1.12.0".into(), |path| format!("v{}", filever(&path))),
             hash: String::new(),
             job: String::new(),
             work: None,
@@ -351,7 +380,7 @@ impl App {
             lookup: None,
             version,
         };
-        if !setup {
+        if !setup && !MOTION_PREVIEW {
             a.restore_measurement(Self::saved_measurements());
             if !a.data[0].is_empty() {
                 a.progress = 100;
@@ -363,6 +392,10 @@ impl App {
     }
     fn apply(&mut self, s: &str) {
         self.report_id = self.report_id.wrapping_add(1);
+        #[cfg(feature = "terminal")]
+        {
+            self.terminal.toast_fx.page = 0;
+        }
         let mut l = s.lines();
         self.progress = l.next().unwrap_or("0").parse().unwrap_or(0);
         self.status = l.next().unwrap_or("").into();
@@ -660,6 +693,19 @@ impl App {
         c.label(24, 467, 864, 14, &self.status);
         prog(c, 24, 505, 864, self.progress);
     }
+    fn toast_opacity(&self, now: Instant) -> u8 {
+        if !self.look.motion {
+            return 255;
+        }
+        let a = now
+            .saturating_duration_since(self.appeared)
+            .as_millis()
+            .min(220);
+        let b = self
+            .until
+            .map_or(220, |e| e.saturating_duration_since(now).as_millis());
+        (a.min(b) * 255 / 220) as u8
+    }
     fn toast_metrics(&self, c: &mut Canvas) {
         let stats = ProfileStats::new(&self.data);
         let busy = self.work.is_some();
@@ -711,6 +757,14 @@ impl App {
             msg.to_owned()
         };
         let done = progress == 100 && show;
+        #[cfg(feature = "terminal")]
+        let (classic, tone, percent) = if self.terminal.enabled {
+            (false, c.accent, self.display_percent())
+        } else {
+            (true, 245, progress)
+        };
+        #[cfg(not(feature = "terminal"))]
+        let (classic, tone, percent) = (true, 245, progress);
         let pct = if done {
             format!("{} / 100", stats.quality())
         } else if progress < 0 {
@@ -718,10 +772,12 @@ impl App {
         } else if progress == 0 {
             "Ожидание".into()
         } else {
-            format!("{progress}%")
+            format!("{percent}%")
         };
-        c.text((222, 9, 165, 15), &pct, 245, true, true, 2);
-        c.text((18, 46, 279, 20), name, 255, true, true, 0);
+        c.text((222, 9, 165, 15), &pct, tone, true, true, 2);
+        if classic {
+            c.text((18, 46, 279, 20), name, 255, true, true, 0);
+        }
         for (i, ((name, v), lane)) in SERVICES
             .into_iter()
             .zip(&self.data)
@@ -754,24 +810,23 @@ impl App {
             };
             c.text((242, y, 52, 14), &ratio, 225, true, false, 2);
         }
-        c.text(
-            (18, 153, 410, 13),
-            &format!(
-                "TGWS  ·  {}",
-                if progress == 0
-                    || self.tg_status.is_empty()
-                    || ((busy || self.login.proxy.is_some()) && !self.proxy_fresh)
-                {
-                    "Ожидание"
-                } else {
-                    &self.tg_status
-                }
-            ),
-            207,
-            true,
-            false,
-            0,
+        let proxy = format!(
+            "TGWS  ·  {}",
+            if progress == 0
+                || self.tg_status.is_empty()
+                || ((busy || self.login.proxy.is_some()) && !self.proxy_fresh)
+            {
+                "Ожидание"
+            } else {
+                &self.tg_status
+            }
         );
+        #[cfg(feature = "terminal")]
+        if self.terminal.enabled {
+            self.toast_footer(c, name, &proxy, &desc);
+            return;
+        }
+        c.text((18, 153, 410, 13), &proxy, 207, true, false, 0);
         c.text(
             (
                 18,
@@ -1454,6 +1509,11 @@ include!("actions.rs");
 include!("views.rs");
 include!("appearance.rs");
 include!("menu.rs");
+#[cfg(feature = "motion-preview")]
+#[path = "preview_icon.rs"]
+mod preview_icon;
+#[path = "tray_popup.rs"]
+mod tray_popup;
 include!("watch_ui.rs");
 fn tray() -> HWND {
     // SAFETY: The class name is NUL-terminated and lives through the call.
@@ -1473,6 +1533,11 @@ const SIGNAL: u32 = WM_APP + 10;
 const REFIT_DISPLAY: u32 = WM_APP + 11;
 const CLEAR_FOCUS: u32 = WM_APP + 12;
 unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    // Explorer may send callbacks directly, bypassing GetMessage.
+    #[cfg(feature = "motion-preview")]
+    if MOTION_PREVIEW && preview_icon::dispatch(h, m, a, b) {
+        return 0;
+    }
     if m == WM_MOUSEACTIVATE && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 {
         return MA_NOACTIVATE as isize;
     }
@@ -1531,7 +1596,12 @@ unsafe fn create(cls: &str, pop: bool) -> HWND {
                 WS_EX_APPWINDOW
             },
         name.as_ptr(),
-        w(NAME).as_ptr(),
+        w(if MOTION_PREVIEW {
+            "happy zapret · ASCII test"
+        } else {
+            NAME
+        })
+        .as_ptr(),
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
         0,
         0,
@@ -1600,6 +1670,8 @@ impl Drop for UiWindow {
 
 pub fn run(mode: &str) -> Result<()> {
     let entered = Instant::now();
+    let offline = cfg!(test) || MOTION_PREVIEW;
+    let mode = if offline { "" } else { mode };
     // Capture the offer before wait-for-window, renderer and tray setup.
     // A later publication must not inherit an earlier key press.
     let offer_signal = if mode == "/accept" && !cfg!(test) {
@@ -1607,15 +1679,16 @@ pub fn run(mode: &str) -> Result<()> {
     } else {
         0
     };
-    support::init();
+    if !MOTION_PREVIEW {
+        support::init();
+    }
     // SAFETY: the message loop and its windows are confined to this thread.
     // Local guards outlive their messages and release resources on early exits.
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize as _);
         let composition = UiComposition::new();
         // The renderer must never determine whether a downloaded EXE runs setup.
-        // Only the interactive test harness is a read-only window.
-        let offline = cfg!(test);
+        // The interactive harness and the standalone demo are read-only windows.
         let setup = !offline
             && (!same(&env::current_exe()?, &exe())
                 || Profile::load().is_err()
@@ -1624,8 +1697,9 @@ pub fn run(mode: &str) -> Result<()> {
             !setup || !tray_background(mode),
             "фоновый запуск требует исправной установки"
         );
-        let mode = if offline { "" } else { mode };
-        let cls = if offline {
+        let cls = if MOTION_PREVIEW {
+            "HappyZapret.AsciiMotionPreview"
+        } else if offline {
             "HappyZapret.IsolatedPreview"
         } else if setup {
             "HappyZapret.Setup2"
@@ -1636,12 +1710,16 @@ pub fn run(mode: &str) -> Result<()> {
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         ensure!(!mux.0.is_null(), "Не удалось проверить запуск приложения");
         if exists {
+            ensure!(!MOTION_PREVIEW, "Окно ASCII test уже открыто.");
             ensure!(
                 !offline,
                 "Закройте главное окно happy zapret перед тестом интерфейса."
             );
             for _ in 0..40 {
                 let h = FindWindowW(w(cls).as_ptr(), null());
+                if !h.is_null() {
+                    tray_popup::forward_activation(h, mode);
+                }
                 if !h.is_null()
                     && PostMessageW(
                         h,
@@ -1679,6 +1757,13 @@ pub fn run(mode: &str) -> Result<()> {
         ensure!(!h.is_null(), "Не удалось создать главное окно");
         let mut popup = UiWindow(create(toast_surface::CLASS, true));
         ensure!(!popup.0.is_null(), "Не удалось создать окно уведомления");
+        let mut tray_menu: Option<tray_popup::Popup> = None;
+        #[cfg(feature = "motion-preview")]
+        let _preview_icon = if MOTION_PREVIEW {
+            Some(preview_icon::Icon::install(h))
+        } else {
+            None
+        };
         let mut tray_pending = None;
         if !offline && !setup && tray().is_null() {
             hidden(vault().join("happy-tray.exe")).spawn()?;
@@ -1687,8 +1772,8 @@ pub fn run(mode: &str) -> Result<()> {
         let mut app = App::new(setup);
         #[cfg(feature = "terminal")]
         {
-            app.start_terminal();
             app.terminal.offline = offline;
+            app.start_terminal();
             #[cfg(test)]
             if std::env::var("HZ_UI_TEST_RENDERER").as_deref() == Ok("legacy") {
                 app.terminal.enabled = false;
@@ -1723,6 +1808,10 @@ pub fn run(mode: &str) -> Result<()> {
         let mut painted_effects = None;
         #[cfg(feature = "terminal")]
         let mut toast_frame = None;
+        #[cfg(feature = "terminal")]
+        let mut painted_meter = None;
+        #[cfg(feature = "terminal")]
+        let mut painted_toast_meter = None;
         let mut main_canvas: Option<Canvas> = None;
         let mut toast_canvas: Option<Canvas> = None;
         let mut main_surface = Surface::default();
@@ -1781,6 +1870,24 @@ pub fn run(mode: &str) -> Result<()> {
 
             let mut id = String::new();
             match msg.message {
+                tray_popup::DONE if msg.hwnd == h => {
+                    // Ignore foreign/spurious wakeups. The result is never a message parameter.
+                    if !tray_menu.as_ref().is_some_and(tray_popup::Popup::finished) {
+                        continue;
+                    }
+                }
+                #[cfg(feature = "motion-preview")]
+                WM_RBUTTONUP if MOTION_PREVIEW && msg.hwnd == h => {
+                    PostMessageW(h, SIGNAL, 6, 0);
+                    continue;
+                }
+                #[cfg(feature = "motion-preview")]
+                preview_icon::RESTORE if MOTION_PREVIEW && msg.hwnd == h => {
+                    if let Some(icon) = &_preview_icon {
+                        icon.restore();
+                    }
+                    continue;
+                }
                 CLEAR_FOCUS if msg.hwnd == h => {
                     if main_press.take().is_some() && GetCapture() == h {
                         ReleaseCapture();
@@ -1798,6 +1905,8 @@ pub fn run(mode: &str) -> Result<()> {
                         last_toast = None;
                         toast_opaque = false;
                     } else {
+                        #[cfg(feature = "terminal")]
+                        app.terminal.stop_motion();
                         main_canvas = None;
                         painted_second = None;
                     }
@@ -1836,6 +1945,10 @@ pub fn run(mode: &str) -> Result<()> {
                     // Keep the offer for later without installing over a game.
                     if !app.visible || IsIconic(h) != 0 {
                         app.auto_pending = false;
+                    }
+                    #[cfg(feature = "motion-preview")]
+                    if MOTION_PREVIEW {
+                        app.tick_preview(Instant::now());
                     }
                     app.poll();
                     #[cfg(feature = "terminal")]
@@ -1902,7 +2015,7 @@ pub fn run(mode: &str) -> Result<()> {
                         && app.terminal.pending.is_none()
                         && app.terminal.controls.loading.is_none()
                         && app.terminal.pulse().is_none()
-                        && !(app.page == Main && app.reveal_step() < BAR_STEPS)
+                        && !(matches!(app.page, Main | Compact) && app.reveal_step() < BAR_STEPS)
                         && (!matches!(app.page, Main | Compact | Settings | Setup)
                             || app.look.art >= 2
                             || (!app.look.animate_art && !app.terminal.zoom)
@@ -1920,11 +2033,21 @@ pub fn run(mode: &str) -> Result<()> {
                     let delay = if app.terminal.enabled
                         && app.visible
                         && !minimized
-                        && app.page == Main
+                        && matches!(app.page, Main | Compact)
                         && growing
                         && app.reveal_step() < BAR_STEPS
                     {
                         delay.min(BAR_DURATION_MS / BAR_STEPS as u128)
+                    } else {
+                        delay
+                    };
+                    #[cfg(feature = "terminal")]
+                    let delay = if app.visible
+                        && !minimized
+                        && app.look.motion
+                        && (app.terminal.flight.is_some() || app.terminal.pulse().is_some())
+                    {
+                        delay.min(MOTION_TICK)
                     } else {
                         delay
                     };
@@ -1937,6 +2060,14 @@ pub fn run(mode: &str) -> Result<()> {
                     } else {
                         delay
                     };
+                    #[cfg(feature = "terminal")]
+                    let delay = app.effects_delay(delay, minimized);
+                    #[cfg(feature = "motion-preview")]
+                    let delay = if MOTION_PREVIEW && app.preview_playing() {
+                        delay.min(32)
+                    } else {
+                        delay
+                    };
                     SetTimer(h, 1, delay.max(10) as u32, None);
                     #[cfg(feature = "terminal")]
                     let checking_version = app.terminal.controls.signalled_zap
@@ -1946,6 +2077,7 @@ pub fn run(mode: &str) -> Result<()> {
                     #[cfg(not(feature = "terminal"))]
                     let checking_version = false;
                     if !checking_version
+                        && tray_menu.is_none()
                         && !app.visible
                         && !app.toast
                         && app.work.is_none()
@@ -2140,7 +2272,14 @@ pub fn run(mode: &str) -> Result<()> {
                     }
                 }
                 SIGNAL => {
-                    if offline && !matches!(msg.wParam, 1 | 5 | 6) {
+                    if MOTION_PREVIEW && msg.wParam == 5 && !is_pop {
+                        // WM_CLOSE / Alt+F4 ends the standalone demo on any screen.
+                        break;
+                    }
+                    if offline
+                        && !matches!(msg.wParam, 1 | 5)
+                        && !(MOTION_PREVIEW && msg.wParam == 6)
+                    {
                         continue;
                     }
                     if matches!(msg.wParam, 10 | 11) {
@@ -2176,7 +2315,19 @@ pub fn run(mode: &str) -> Result<()> {
                             }
                         }
                     } else if msg.wParam == 6 {
-                        id = app.menu(h)?;
+                        if let Some(menu) = &tray_menu {
+                            menu.cancel();
+                        } else {
+                            match tray_popup::Popup::open(h, &mut app) {
+                                Ok(menu) => tray_menu = Some(menu),
+                                Err(e) => app.inform(
+                                    "меню недоступно",
+                                    "не удалось открыть меню",
+                                    &e.to_string(),
+                                    3500,
+                                ),
+                            }
+                        }
                     } else if msg.wParam == 7 && app.work.is_some() {
                         resume_requested = true;
                     } else {
@@ -2203,6 +2354,19 @@ pub fn run(mode: &str) -> Result<()> {
                     continue;
                 }
             }
+            if id.is_empty() && tray_menu.as_ref().is_some_and(tray_popup::Popup::finished) {
+                if let Some(menu) = tray_menu.take() {
+                    match menu.finish() {
+                        Ok((snapshot, command)) => id = app.finish_tray_menu(h, snapshot, command),
+                        Err(e) => app.inform(
+                            "меню недоступно",
+                            "не удалось открыть меню",
+                            &e.to_string(),
+                            3500,
+                        ),
+                    }
+                }
+            }
             if !id.is_empty() {
                 if matches!(
                     id.as_str(),
@@ -2224,8 +2388,12 @@ pub fn run(mode: &str) -> Result<()> {
                 if app.terminal.enabled {
                     SetTimer(h, 1, 25, None);
                 }
+                #[cfg(feature = "terminal")]
+                let before = (app.view_key(), app.choice(&id));
                 match app.act(h, &id) {
                     Ok(true) => break,
+                    #[cfg(feature = "terminal")]
+                    Ok(false) => app.feedback(before.0, before.1, &id),
                     Err(e) => {
                         #[cfg(feature = "terminal")]
                         if app.terminal.enabled {
@@ -2240,10 +2408,19 @@ pub fn run(mode: &str) -> Result<()> {
                             alert(&app.status)
                         }
                     }
-                    _ => {}
+                    #[cfg(not(feature = "terminal"))]
+                    Ok(false) => {}
                 }
             }
             let drawable = app.visible && IsIconic(h) == 0;
+            #[cfg(feature = "terminal")]
+            if terminal {
+                app.tick_meter(Instant::now());
+            }
+            #[cfg(feature = "terminal")]
+            if !drawable || !app.look.motion || app.terminal.message.is_some() {
+                app.terminal.stop_motion();
+            }
             let main_open = !app.setup && drawable;
             if !offline
                 && main_open
@@ -2328,7 +2505,12 @@ pub fn run(mode: &str) -> Result<()> {
                         && page == app.page;
                     let c = app.page.canvas(h, &mut page, &mut main_canvas)?;
                     #[cfg(feature = "terminal")]
-                    let effects = (app.reveal_step(), app.art_index(), app.terminal.pulse());
+                    let effects = (
+                        app.reveal_step(),
+                        app.art_index(),
+                        app.terminal.pulse(),
+                        app.motion_frame(),
+                    );
                     #[cfg(feature = "terminal")]
                     let terminal_patch = painted_effects.filter(|_| {
                         app.terminal.enabled
@@ -2342,12 +2524,30 @@ pub fn run(mode: &str) -> Result<()> {
                     if let Some(_previous_effects) = terminal_patch {
                         #[cfg(feature = "terminal")]
                         {
-                            let (bars, frame, pulse) = _previous_effects;
+                            let (bars, frame, pulse, flight) = _previous_effects;
+                            if painted_meter != Some(app.meter_value()) {
+                                if let Some(area) = app.meter_area(page) {
+                                    app.paint_meter(c, page);
+                                    c.show_art(surface, app.alpha(), area);
+                                }
+                            }
                             if app.has_clock(page) && painted_second.as_ref() != Some(&stamp) {
                                 App::draw_clock(c, &stamp);
                                 c.show_art(surface, app.alpha(), (277, 16, 104, 28));
                             }
                             if app.terminal.message.is_none() {
+                                let prompt = effects.3.and_then(FlightFrame::prompt);
+                                if Option::and_then(flight, FlightFrame::prompt) != prompt {
+                                    let area = FlightFrame::draw_prompt(c, prompt);
+                                    c.show_art(surface, app.alpha(), area);
+                                }
+                                if flight != effects.3 {
+                                    if let Some(mark) = effects.3.or(flight) {
+                                        let area = mark.draw(c, effects.3.is_none());
+                                        keyboard.draw(&app, c, Some(area));
+                                        c.show_art(surface, app.alpha(), area);
+                                    }
+                                }
                                 if pulse != effects.2 {
                                     if let Some(area) = app.patch_option(c, page) {
                                         // Adjacent options share a repainted strip.
@@ -2363,7 +2563,7 @@ pub fn run(mode: &str) -> Result<()> {
                                 }) {
                                     let (right, y) = if page == Compact {
                                         (412, 225)
-                                    } else if app.work.is_some() && app.job != "watch" {
+                                    } else if app.progress_visible() {
                                         (878, 396)
                                     } else {
                                         (486, 396)
@@ -2371,9 +2571,21 @@ pub fn run(mode: &str) -> Result<()> {
                                     App::terminal_timer(c, right, y, seconds);
                                     c.show_art(surface, app.alpha(), (right - 82, y, 82, 24));
                                 }
-                                if page == Main && !app.terminal.zoom && bars != effects.0 {
-                                    app.terminal_bars(c, false, effects.0);
-                                    c.show_art(surface, app.alpha(), (54, 330, 803, 28));
+                                if matches!(page, Main | Compact)
+                                    && !app.terminal.zoom
+                                    && bars != effects.0
+                                {
+                                    let area = App::quality_bar(
+                                        c,
+                                        page == Compact,
+                                        ProfileStats::new(&app.data).quality(),
+                                        effects.0,
+                                    );
+                                    c.show_art(surface, app.alpha(), area);
+                                    if page == Main {
+                                        app.terminal_bars(c, false, effects.0);
+                                        c.show_art(surface, app.alpha(), (54, 330, 803, 28));
+                                    }
                                 }
                                 if matches!(page, Main | Compact | Settings | Setup)
                                     && frame != effects.1
@@ -2431,6 +2643,13 @@ pub fn run(mode: &str) -> Result<()> {
                         }
                     } else {
                         app.render(c, page);
+                        #[cfg(feature = "terminal")]
+                        if let Some(mark) = effects.3 {
+                            mark.draw(c, false);
+                            if let Some(prompt) = mark.prompt() {
+                                FlightFrame::draw_prompt(c, Some(prompt));
+                            }
+                        }
                         keyboard.draw(&app, c, None);
                         c.show(surface, app.alpha(), 255);
                     }
@@ -2438,8 +2657,11 @@ pub fn run(mode: &str) -> Result<()> {
                     #[cfg(feature = "terminal")]
                     if app.terminal.enabled {
                         growing = app.look.motion
-                            && ((page == Main && effects.0 < BAR_STEPS) || effects.2.is_some());
+                            && ((matches!(page, Main | Compact) && effects.0 < BAR_STEPS)
+                                || effects.2.is_some()
+                                || effects.3.is_some());
                         painted_effects = Some(effects);
+                        painted_meter = Some(app.meter_value());
                     }
                     painted = Some(key);
                     painted_report = Some(app.report_id);
@@ -2475,18 +2697,22 @@ pub fn run(mode: &str) -> Result<()> {
                     .context("Не удалось подготовить уведомление")?;
 
                 if !shown {
+                    #[cfg(feature = "terminal")]
+                    {
+                        app.terminal.toast_fx.page = 0;
+                    }
                     app.appeared = Instant::now();
                     shown = true;
                 }
-                let fade = if app.look.motion {
-                    let a = app.appeared.elapsed().as_millis().min(220);
-                    let b = app.until.map_or(220, |e| {
-                        e.saturating_duration_since(Instant::now()).as_millis()
-                    });
-                    (a.min(b) * 255 / 220) as u8
-                } else {
-                    255
-                };
+                #[cfg(feature = "terminal")]
+                let (phase, toast_accent) = (app.toast_phase(Instant::now()), app.terminal.color);
+                #[cfg(feature = "terminal")]
+                {
+                    app.terminal.toast_fx.frame = phase;
+                }
+                #[cfg(not(feature = "terminal"))]
+                let (phase, toast_accent) = (0_u8, 0_u32);
+                let fade = app.toast_opacity(Instant::now());
                 let previous = popup.0;
                 let surface = toast_surface.target(&composition, &mut popup.0, mini, blur, fade)?;
                 let pop = popup.0;
@@ -2499,7 +2725,7 @@ pub fn run(mode: &str) -> Result<()> {
                 let key = (
                     app.report_id,
                     app.revision,
-                    app.progress,
+                    (app.progress, phase, toast_accent),
                     app.work.is_some(),
                     app.fresh_measurement,
                     app.proxy_fresh,
@@ -2519,6 +2745,11 @@ pub fn run(mode: &str) -> Result<()> {
                     && last_toast.is_some()
                     && painted_notice == notice;
                 if terminal && steady && last_toast == Some(key) {
+                    #[cfg(feature = "terminal")]
+                    if notice.is_none() && painted_toast_meter != Some(app.meter_value()) {
+                        app.paint_meter(mini, Toast);
+                        mini.show_art(surface, toast_alpha, TOAST_BAR);
+                    }
                     #[cfg(feature = "terminal")]
                     if toast_frame != Some(app.art_index()) {
                         if let Some(region) = app.terminal_animation(mini, Toast) {
@@ -2542,6 +2773,7 @@ pub fn run(mode: &str) -> Result<()> {
                 #[cfg(feature = "terminal")]
                 {
                     toast_frame = Some(app.art_index());
+                    painted_toast_meter = Some(app.meter_value());
                 }
                 painted_notice = notice;
                 toast_opaque = fade == 255;
@@ -2571,6 +2803,10 @@ pub fn run(mode: &str) -> Result<()> {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
                 );
             }
+        }
+        if let Some(menu) = tray_menu.take() {
+            menu.cancel();
+            let _ = menu.finish();
         }
         drop(toast_surface);
         drop(main_surface);

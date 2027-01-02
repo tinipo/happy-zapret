@@ -130,9 +130,9 @@ impl Terminal {
         }
         false
     }
-    fn pulse(&self) -> Option<&'static str> {
-        let step = self.effect?.elapsed().as_millis() / 80;
-        ["·", "+", "×"].get(step as usize).copied()
+    fn pulse(&self) -> Option<usize> {
+        let step = self.effect?.elapsed().as_millis() / 40;
+        (step < 6).then_some(step as usize)
     }
 }
 impl App {
@@ -206,8 +206,9 @@ impl App {
             return label.to_string();
         }
         if self.look.motion && self.terminal.changing == id {
-            if let Some(mark) = self.terminal.pulse() {
-                return format!("{mark}{label}{mark}");
+            if let Some(step) = self.terminal.pulse() {
+                let (l, r) = [('>', '<'), ('+', '+'), ('*', '*'), ('+', '+'), ('|', '|'), ('[', ']')][step];
+                return format!("{l}{label}{r}");
             }
         }
         format!("[{label}]")

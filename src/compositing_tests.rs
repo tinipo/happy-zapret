@@ -285,6 +285,10 @@ impl Canvas {
 
     // Test background is synthetic. No screenshots of the user's desktop.
     pub(crate) fn preview(&self, name: &str, alpha: u32) {
+        self.preview_opacity(name, alpha, 255);
+    }
+
+    pub(crate) fn preview_opacity(&self, name: &str, alpha: u32, opacity: u8) {
         self.encode(alpha, None);
         // SAFETY: the DIB is flushed by encode and remains unchanged until
         // this read-only preview has been copied.
@@ -321,7 +325,11 @@ impl Canvas {
                     } else {
                         bg
                     };
-                    data.push((color as f32 + bg * (255 - (p >> 24)) as f32 / 255.).round() as u8);
+                    let coverage = f32::from(opacity) / 255.;
+                    data.push(
+                        (color as f32 * coverage + bg * (1. - coverage * (p >> 24) as f32 / 255.))
+                            .round() as u8,
+                    );
                 }
             }
         }

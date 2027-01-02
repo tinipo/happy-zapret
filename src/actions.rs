@@ -598,6 +598,17 @@ impl App {
     }
     fn act(&mut self, h: HWND, id: &str) -> Result<bool> {
         #[cfg(feature = "terminal")]
+        if self.toast_page(id) {
+            return Ok(false);
+        }
+        #[cfg(feature = "motion-preview")]
+        if MOTION_PREVIEW {
+            if let Some(exit) = self.preview_action(id)? {
+                self.revision = self.revision.wrapping_add(1);
+                return Ok(exit);
+            }
+        }
+        #[cfg(feature = "terminal")]
         if self.terminal.offline && !offline_action(id) {
             self.terminal.offline_notice();
             return Ok(false);
@@ -640,7 +651,7 @@ impl App {
                 }
                 self.watch_ready(ready);
                 self.record_state();
-                if ready && next.enabled && active(&self.profile.root).ok().flatten().is_some_and(|pid|!isolate::managed(pid)){self.inform("нужен перезапуск zapret","для изоляции профилей","трей → перезапустить zapret · когда будет удобно",8000);}
+                if ready && next.enabled && active(&self.profile.root).ok().flatten().is_some_and(|pid|!isolate::managed(pid)){self.inform("нужен перезапуск zapret","для изоляции профилей","трей → сервис → перезапустить zapret",8000);}
                 if !next.enabled && matches!(self.job.as_str(),"watch"|"accept") {
                     atomic(home().join("cancel"),"1")?;
                     self.accept_queued = None;
